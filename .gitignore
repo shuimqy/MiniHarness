@@ -1,0 +1,6 @@
+.venv/
+.miniharness/
+.cache/
+.env
+__pycache__/
+*.pyc

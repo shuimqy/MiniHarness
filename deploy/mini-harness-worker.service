@@ -1,0 +1,24 @@
+[Unit]
+Description=MiniHarness worker
+After=network-online.target
+
+[Service]
+User=miniharness
+Group=miniharness
+WorkingDirectory=/opt/miniharness
+EnvironmentFile=/etc/miniharness/worker.env
+Environment=HARNESS_DB=/var/lib/miniharness/runs.sqlite3
+Environment=HARNESS_WORKSPACE=/srv/miniharness/workspace
+StateDirectory=miniharness
+StateDirectoryMode=0700
+UMask=0077
+ExecStart=/opt/miniharness/.venv/bin/mini-harness-worker
+Restart=on-failure
+RestartSec=2
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+
+[Install]
+WantedBy=multi-user.target
