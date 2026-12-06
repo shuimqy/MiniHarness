@@ -3,13 +3,15 @@
 每次调用 advance() 推进一个可独立保存的步骤。
 """
 
-import json
 import time
-from dataclasses import asdict
 
+from harness.context.messages import assistant_call_ids
+from harness.context.selection import encoded_size, request_messages, select_history
 from harness.core.protocols import Model, ToolResult
 from harness.runtime.errors import BudgetExceeded, StepLimitExceeded
 from harness.runtime.state import State
+from harness.security.approval import ApprovalExpired
+from harness.security.policy import Decision
 
 
 def remaining_time(state: State) -> float:
@@ -30,11 +32,9 @@ def advance(state: State, model: Model, registry, on_start=None):
     if state.phase == "model":
         if state.steps >= state.max_steps:
             raise StepLimitExceeded(f"本轮已调用模型 {state.steps} 次，仍未得到最终答复。")
-        schemas = [(t.name, t.description, t.parameters.model_json_schema()) for t in registry.tools]
-        payload = json.dumps([[asdict(m) for m in state.messages], schemas], ensure_ascii=False)
-        # 以 UTF-8 字节数保守预留输入，再按供应商返回的实际用量结算。
-        estimate = len(payload.encode()) + 64
-        state.output_limit = min(4096, state.max_tokens - state.tokens - estimate)
+        remaining = state.max_tokens - state.tokens
+        state.request_start, estimate = select_history(state.messages, state.history_size, registry.tools, remaining - 1)
+        state.output_limit = min(4096, remaining - estimate)
         if state.output_limit < 1:
             raise BudgetExceeded("Token 预算已耗尽。")
         state.reservation = estimate + state.output_limit
@@ -45,7 +45,7 @@ def advance(state: State, model: Model, registry, on_start=None):
 
     if state.phase == "request":
         response = model.respond(
-            tuple(state.messages),
+            request_messages(state.messages, state.request_start),
             registry.tools,
             max_output_tokens=state.output_limit,
             timeout=timeout,
@@ -54,7 +54,7 @@ def advance(state: State, model: Model, registry, on_start=None):
         usage = response.total_tokens
         # 已在请求前预留预算，结算时只补记实际用量与预留的差额。
         if usage is None:
-            charged = state.reservation - state.output_limit + len(json.dumps(asdict(reply), ensure_ascii=False).encode())
+            charged = state.reservation - state.output_limit + encoded_size(reply)
         else:
             charged = usage
             state.actual_tokens += usage
@@ -63,11 +63,7 @@ def advance(state: State, model: Model, registry, on_start=None):
         remaining_time(state)
         if state.tokens > state.max_tokens:
             raise BudgetExceeded("Token 预算已耗尽。")
-        if reply.role != "assistant" or not (reply.calls or reply.text.strip()):
-            raise ValueError("模型回复为空或角色无效。")
-        ids = [call.id for call in reply.calls]
-        if not all(ids) or len(set(ids)) != len(ids):
-            raise ValueError("工具调用必须具有非空且唯一的 ID。")
+        assistant_call_ids(reply)
         state.messages.append(reply)
         state.pending = list(reply.calls)
         if state.pending:
@@ -80,23 +76,37 @@ def advance(state: State, model: Model, registry, on_start=None):
     call = state.pending[0]
     if state.tokens >= state.max_tokens:
         raise BudgetExceeded("Token 预算已耗尽。")
-    if state.phase == "tool":
-        validation = registry.validate(call)
-        if isinstance(validation, ToolResult):
-            state.finish_call(validation)
+    validation = registry.validate(call)
+    if isinstance(validation, ToolResult):
+        state.finish_call(validation)
+        return "tool_rejected"
+    decision = registry.permission(call)
+    if decision == Decision.DENY:
+        state.finish_call(ToolResult(call.id, "只读模式禁止写入或执行未声明的操作。", False))
+        return "tool_rejected"
+    if decision == Decision.ASK:
+        preview = registry.preview(call, validation)
+        if isinstance(preview, ToolResult):
+            state.finish_call(preview)
             return "tool_rejected"
-        if registry.requires_approval(call) and state.approved != state.binding():
+        state.edit_preview = preview
+        if state.approved != state.binding():
+            state.approved = ""
             state.phase = "approval"
             return "approval_requested"
+    if state.phase == "tool":
         state.invocation_replay_safe = registry.replay_safe(call)
         # 先标记即将执行并返回，下一步才调用工具。
         state.phase = "invoking"
         return "tool_started"
     if state.phase == "invoking":
-        if registry.requires_approval(call) and state.approved != state.binding():
-            state.phase = "approval"
-            return "approval_requested"
-        result = registry.execute(call, on_start)
+        version = state.edit_preview["version"] if state.edit_preview else None
+        try:
+            result = registry.execute(call, on_start, approved=state.approved == state.binding(), version=version)
+        except ApprovalExpired:
+            state.approved = ""
+            state.phase = "tool"
+            return "file_changed"
         state.finish_call(result)
         return "tool_completed" if result.success else "tool_rejected"
     raise ValueError("未知的运行阶段。")

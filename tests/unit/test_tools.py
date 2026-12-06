@@ -5,7 +5,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from harness.core.protocols import ToolCall
-from harness.tools.list_files import ListFiles
+from harness.tools.filesystem.list_files import ListFiles
 from harness.tools.registry import ToolRegistry
 
 

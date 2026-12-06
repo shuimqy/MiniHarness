@@ -18,9 +18,9 @@ class ToolCall:
 
 @dataclass(frozen=True)
 class Message:
-    """用户输入或助手回复。助手的一轮回复可以包含多个工具调用。"""
+    """系统指令、用户输入或助手回复。助手的一轮回复可以包含多个工具调用。"""
 
-    role: Literal["user", "assistant"]
+    role: Literal["system", "user", "assistant"]
     text: str = ""
     calls: tuple[ToolCall, ...] = ()
 
@@ -32,6 +32,13 @@ class ToolResult:
     tool_call_id: str
     content: str
     success: bool
+
+
+def decode_message(item: dict) -> Message | ToolResult:
+    """从检查点或会话记录还原消息及其关联的工具调用。"""
+    if "role" in item:
+        return Message(**{**item, "calls": tuple(ToolCall(**call) for call in item["calls"])})
+    return ToolResult(**item)
 
 
 class Tool(Protocol):

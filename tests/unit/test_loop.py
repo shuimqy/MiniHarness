@@ -8,7 +8,7 @@ from harness.core.protocols import Message, ModelResponse, ToolCall, ToolResult
 from harness.models.deepseek import DeepSeek
 from harness.runtime.errors import StepLimitExceeded
 from harness.runtime.loop import run
-from harness.tools.add import Add
+from harness.tools.math.add import Add
 
 
 class ScriptedModel:
@@ -80,7 +80,10 @@ class LoopTests(unittest.TestCase):
         http_client = httpx.Client(transport=httpx.MockTransport(respond))
         with OpenAI(api_key="test", http_client=http_client) as client:
             model = DeepSeek(client, "test")
-            self.assertEqual(run("calculate", model, [Add()], max_tokens=2048, timeout=20), "42")
+            self.assertEqual(run("calculate", model, [Add()], system_prompt="使用工具核对计算。",
+                                 max_tokens=2048, timeout=20), "42")
+        for request in requests:
+            self.assertEqual(request["messages"][0], {"role": "system", "content": "使用工具核对计算。"})
         self.assertEqual(requests[0]["tools"][0]["function"]["parameters"]["required"], ["a", "b"])
         result = requests[1]["messages"][-1]
         self.assertEqual(result["tool_call_id"], "abc")

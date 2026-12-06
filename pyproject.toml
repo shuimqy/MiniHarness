@@ -11,12 +11,11 @@ web = ["fastapi>=0.115,<1", "uvicorn>=0.30,<1"]
 mini-harness = "interfaces.cli.main:main"
 mini-harness-server = "interfaces.server:main"
 mini-harness-api = "interfaces.api.app:main"
-mini-harness-worker = "worker.main:main"
 
 [build-system]
 requires = ["uv_build>=0.9,<0.14"]
 build-backend = "uv_build"
 
 [tool.uv.build-backend]
-module-name = ["harness", "interfaces", "service", "worker"]
+module-name = ["harness", "interfaces", "service"]
 module-root = ""

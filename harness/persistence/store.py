@@ -4,17 +4,23 @@
 记录任务变化，供 API 查询和 SSE 补发。每次状态变更与对应事件一同提交。
 """
 
-import hashlib
 import json
+import os
 import sqlite3
 import time
 import uuid
 from contextlib import contextmanager
+from dataclasses import replace
 from pathlib import Path
 
-from harness.core.protocols import ToolResult
+from harness.context.messages import system_prefix
+from harness.core.protocols import Message, ToolResult
+from harness.observability.events import event_details
+from harness.recovery import checkpoint
 from harness.persistence.errors import Conflict, QuotaExceeded
+from harness.persistence.session_history import SessionHistory
 from harness.runtime.state import State
+from harness.security.policy import Decision
 
 # 等待审批或人工核对的任务还可能继续，事件订阅应保持打开。
 TERMINAL = {"completed", "cancelled", "failed", "expired", "interrupted", "redirected"}
@@ -23,20 +29,25 @@ TERMINAL = {"completed", "cancelled", "failed", "expired", "interrupted", "redir
 class Store:
     """API 和 Worker 共用的任务存储。每次操作独立打开连接。"""
 
-    def __init__(self, path):
+    def __init__(self, path, *, workspace=None):
         """初始化数据库，并为旧版数据库补齐新增列。"""
         self.path = Path(path).resolve()
+        self.workspace = os.path.normcase(str(Path(workspace or '.').resolve()))
+        self.history = SessionHistory(self.path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self.connection() as db:
             db.execute("PRAGMA journal_mode=WAL")
             db.executescript("""
                 CREATE TABLE IF NOT EXISTS runs(
                     id TEXT PRIMARY KEY, status TEXT NOT NULL, version INTEGER NOT NULL,
-                    checkpoint TEXT NOT NULL, deadline REAL NOT NULL, error TEXT NOT NULL DEFAULT '',
+                    checkpoint TEXT, deadline REAL NOT NULL, error TEXT NOT NULL DEFAULT '',
                     cancel_requested INTEGER NOT NULL DEFAULT 0,
                     session_id TEXT, model TEXT, interrupt_requested_at REAL, redirect_id TEXT
                 );
                 CREATE INDEX IF NOT EXISTS runs_status ON runs(status);
+                CREATE TABLE IF NOT EXISTS session_history(
+                    session_id TEXT PRIMARY KEY, end_offset INTEGER NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS events(
                     id INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT NOT NULL,
                     kind TEXT NOT NULL, created REAL NOT NULL, details TEXT NOT NULL DEFAULT '{}'
@@ -52,10 +63,56 @@ class Store:
             if "cancel_requested" not in run_columns:
                 db.execute("ALTER TABLE runs ADD COLUMN cancel_requested INTEGER NOT NULL DEFAULT 0")
             for column, kind in (("session_id", "TEXT"), ("model", "TEXT"),
-                                 ("interrupt_requested_at", "REAL"), ("redirect_id", "TEXT")):
+                                 ("interrupt_requested_at", "REAL"), ("redirect_id", "TEXT"),
+                                 ("history_end", "INTEGER"), ("completed_end", "INTEGER"),
+                                 ("prompt_title", "TEXT"), ("completed_start", "INTEGER"),
+                                 ("steps", "INTEGER"), ("charged_tokens", "INTEGER"),
+                                 ("reported_tokens", "INTEGER")):
                 if column not in run_columns:
                     db.execute(f"ALTER TABLE runs ADD COLUMN {column} {kind}")
+            if "workspace" not in run_columns:
+                db.execute("ALTER TABLE runs ADD COLUMN workspace TEXT")
+                db.execute("UPDATE runs SET workspace=?", (self.workspace,))
+            db.execute("CREATE INDEX IF NOT EXISTS runs_workspace ON runs(workspace,session_id)")
             db.execute("CREATE INDEX IF NOT EXISTS runs_session ON runs(session_id,status)")
+
+            checkpoint_column = next(c for c in db.execute("PRAGMA table_info(runs)") if c["name"] == "checkpoint")
+            if checkpoint_column["notnull"]:
+                db.execute("ALTER TABLE runs RENAME COLUMN checkpoint TO old_checkpoint")
+                db.execute("ALTER TABLE runs ADD COLUMN checkpoint TEXT")
+                db.execute("UPDATE runs SET checkpoint=old_checkpoint")
+                db.execute("ALTER TABLE runs DROP COLUMN old_checkpoint")
+            if "completed_start" not in run_columns:
+                self._release_archived_checkpoints(db)
+
+    def _release_archived_checkpoints(self, db):
+        """升级时按已提交的 JSONL 记录核实归档，只释放能取回原答复的已完成任务。"""
+        for head in db.execute("SELECT session_id,end_offset FROM session_history"):
+            try:
+                for start, end, record in self.history.records(head["session_id"], head["end_offset"]):
+                    row = db.execute("""SELECT * FROM runs WHERE id=? AND session_id=?
+                                       AND status='completed' AND checkpoint IS NOT NULL""",
+                                     (record["run_id"], head["session_id"])).fetchone()
+                    if row is None:
+                        continue
+                    state = State.load(row["checkpoint"])
+                    messages = record["messages"]
+                    if not messages or messages[-1].get("role") != "assistant" or messages[-1]["text"] != state.answer:
+                        continue
+                    title = row["prompt_title"]
+                    if title is None:
+                        title = state.messages[state.history_size].text[:80]
+                    self._finish_archive(db, row["id"], state, title, start, end)
+            except FileNotFoundError:
+                # 分开复制数据库和会话目录的旧备份可能尚未带上 JSONL。
+                continue
+
+    @staticmethod
+    def _finish_archive(db, run_id, state, title, start, end):
+        """将执行快照替换为状态查询所需的统计、标题和归档位置。"""
+        db.execute("""UPDATE runs SET checkpoint=NULL,prompt_title=?,completed_start=?,completed_end=?,
+                       steps=?,charged_tokens=?,reported_tokens=? WHERE id=?""",
+                   (title, start, end, state.steps, state.tokens, state.actual_tokens, run_id))
 
     @contextmanager
     def connection(self, write=False):
@@ -77,6 +134,32 @@ class Store:
         db.execute("INSERT INTO events(run_id,kind,created,details) VALUES(?,?,?,?)",
                    (run_id, kind, time.time(), json.dumps(details)))
 
+    def _history_end(self, db, session_id):
+        """首次续聊时从旧数据库最后完成的检查点导入该会话。"""
+        head = db.execute("SELECT end_offset FROM session_history WHERE session_id=?", (session_id,)).fetchone()
+        if head:
+            return head["end_offset"]
+        previous = db.execute(
+            """SELECT r.id,r.checkpoint FROM runs r WHERE r.session_id=? AND r.status='completed'
+               ORDER BY (SELECT MAX(e.id) FROM events e WHERE e.run_id=r.id AND e.kind='completed') DESC,
+                        r.rowid DESC LIMIT 1""",
+            (session_id,),
+        ).fetchone()
+        if previous:
+            state = State.load(previous["checkpoint"])
+            end = self._append_history(db, session_id, previous["id"], state, 0)
+            last = state.messages[-1]
+            if isinstance(last, Message) and last.role == "assistant" and last.text == state.answer:
+                self._finish_archive(db, previous["id"], state, state.messages[state.history_size].text[:80], 0, end)
+            return end
+        return 0
+
+    def _append_history(self, db, session_id, run_id, state, end):
+        """先刷盘，再随任务事务提交新游标。回滚留下的尾部会在重试时覆盖。"""
+        end = self.history.append(session_id, run_id, state, end)
+        db.execute("INSERT OR REPLACE INTO session_history(session_id,end_offset) VALUES(?,?)", (session_id, end))
+        return end
+
     def submit(self, prompt, *, session_id=None, model=None, **limits):
         """按步数、时间和 Token 限制创建待执行任务，返回任务 ID。"""
         run_id = uuid.uuid4().hex
@@ -84,31 +167,69 @@ class Store:
             # 配额检查和入队共用写事务，并发提交时也遵守同一个上限。
             if db.execute("SELECT count(*) FROM runs WHERE status IN ('queued','running','approval','uncertain')").fetchone()[0] >= 64:
                 raise QuotaExceeded("活跃任务已达到上限。")
+            end = None
             history = ()
             if session_id is not None:
+                owner = db.execute("SELECT workspace FROM runs WHERE session_id=? LIMIT 1", (session_id,)).fetchone()
+                if owner and owner["workspace"] != self.workspace:
+                    raise Conflict("该会话属于其他工作区。")
                 running = db.execute(
                     "SELECT 1 FROM runs WHERE session_id=? AND status IN ('queued','running','approval','uncertain')",
                     (session_id,),
                 ).fetchone()
                 if running:
                     raise Conflict("该会话已有任务正在执行或等待处理。")
-                previous = db.execute(
-                    """
-                    SELECT r.checkpoint FROM runs r WHERE r.session_id=? AND r.status='completed'
-                    ORDER BY (SELECT MAX(e.id) FROM events e WHERE e.run_id=r.id AND e.kind='completed') DESC,
-                             r.rowid DESC LIMIT 1
-                    """,
-                    (session_id,),
-                ).fetchone()
-                if previous:
-                    history = State.load(previous["checkpoint"]).messages
+                end = self._history_end(db, session_id)
+                history = self.history.read(session_id, end)
             state = State.start(prompt, history, **limits)
             db.execute(
-                "INSERT INTO runs(id,status,version,checkpoint,deadline,session_id,model) VALUES(?,'queued',0,?,?,?,?)",
-                (run_id, state.dump(), state.deadline, session_id, model),
+                "INSERT INTO runs(id,status,version,checkpoint,deadline,session_id,model,history_end,workspace) VALUES(?,'queued',0,?,?,?,?,?,?)",
+                (run_id, self._dump_state(state, end), state.deadline, session_id, model, end, self.workspace),
             )
             self.event(db, run_id, "submitted", {"status": "queued"})
         return run_id
+
+    def list_sessions(self, offset):
+        """按最近活动列出工作区内已提交过任务的会话，包括仅有中断任务的会话。"""
+        with self.connection() as db:
+            rows = db.execute("""
+                WITH sessions AS (
+                    SELECT session_id, MIN(rowid) AS first_row FROM runs
+                    WHERE workspace=? AND session_id IS NOT NULL GROUP BY session_id
+                ), activity AS (
+                    SELECT r.session_id, MAX(e.id) AS last_event FROM sessions s
+                    JOIN runs r ON r.session_id=s.session_id JOIN events e ON e.run_id=r.id
+                    GROUP BY r.session_id
+                )
+                SELECT s.session_id, e.created AS updated_at, recent.status,
+                       coalesce(first.prompt_title, substr(json_extract(first.checkpoint, '$.messages[' ||
+                           coalesce(json_extract(first.checkpoint,'$.history_size'),0) || '].text'),1,80)) AS title
+                FROM sessions s JOIN runs first ON first.rowid=s.first_row
+                JOIN activity a ON a.session_id=s.session_id JOIN events e ON e.id=a.last_event
+                JOIN runs recent ON recent.id=e.run_id ORDER BY e.id DESC LIMIT 21 OFFSET ?
+            """, (self.workspace, offset)).fetchall()
+        return {"sessions": [dict(row) for row in rows[:20]],
+                "next_offset": offset + 20 if len(rows) > 20 else None}
+
+    def session_preview(self, session_id):
+        """从已提交历史中取最近对话预览，并附上最近尚未完成的任务。"""
+        with self.connection(True) as db:
+            latest = db.execute(
+                "SELECT id,status,checkpoint FROM runs WHERE workspace=? AND session_id=? ORDER BY rowid DESC LIMIT 1",
+                (self.workspace, session_id),
+            ).fetchone()
+            if latest is None:
+                raise KeyError(session_id)
+            messages = self.history.read(session_id, self._history_end(db, session_id))
+            visible = [m for m in messages if getattr(m, "role", None) in {"user", "assistant"} and m.text]
+            preview = [{"role": m.role, "text": m.text[:4000], "truncated": len(m.text) > 4000}
+                       for m in visible[-20:]]
+            task = None
+            if latest["status"] not in {"completed", "redirected"}:
+                state = State.load(latest["checkpoint"])
+                task = {"run_id": latest["id"], "status": latest["status"],
+                        "prompt": state.messages[state.history_size].text[:4000]}
+        return {"messages": preview, "has_earlier": len(visible) > 20, "latest_task": task}
 
     @staticmethod
     def row(db, run_id):
@@ -118,32 +239,72 @@ class Store:
             raise KeyError(run_id)
         return row
 
+    @staticmethod
+    def _dump_state(state, end):
+        """保留本轮的系统前缀和任务消息。旧格式以及无历史的任务可直接保存。"""
+        if not end:
+            return state.dump()
+        prefix = system_prefix(state.messages)
+        messages = state.messages[:prefix] + state.messages[state.history_size:]
+        return replace(state, messages=messages, history_size=prefix).dump()
+
+    def _load_state(self, row):
+        """按任务绑定的字节位置重建执行时的消息顺序及请求窗口。"""
+        if row["checkpoint"] is None:
+            raise Conflict("任务已归档，执行检查点已释放。")
+        state = State.load(row["checkpoint"])
+        if row["completed_end"] is not None:
+            # 完成时保留了原始 history_size，因此补回消息即可恢复原快照。
+            state.messages = self.history.read(row["session_id"], row["completed_end"])
+        elif row["history_end"]:
+            history = self.history.read(row["session_id"], row["history_end"])
+            prefix = state.history_size
+            previous = history[system_prefix(history):]
+            state.messages[prefix:prefix] = previous
+            state.history_size += len(previous)
+        return state
+
     def snapshot(self, run_id):
-        """读取包含检查点和版本号的任务快照，供 Worker 推进一步。"""
+        """读取任务快照；已释放执行状态的完成任务返回空检查点。"""
         with self.connection() as db:
-            return self.row(db, run_id)
+            row = self.row(db, run_id)
+            if row["checkpoint"] is not None and (row["history_end"] or row["completed_end"] is not None):
+                return {**row, "checkpoint": self._load_state(row).dump()}
+            return row
+
+    def execution_state(self, run_id):
+        """一次读取同一版本的任务行和内存状态，供 Worker 连续执行。"""
+        with self.connection() as db:
+            row = self.row(db, run_id)
+        return row, self._load_state(row)
+
+    def execution_control(self, run_id, version):
+        """每步核对执行权和停止标记。版本或状态改变后，旧执行者退出。"""
+        with self.connection() as db:
+            return db.execute(
+                """SELECT id,version,cancel_requested,interrupt_requested_at FROM runs
+                   WHERE id=? AND version=? AND status='running'""",
+                (run_id, version),
+            ).fetchone()
 
     def update(self, db, row, state, status, event, error=""):
         """在已有写事务中按旧版本更新检查点，并记录对应事件。"""
+        archive = status == "completed" and row["session_id"] is not None
+        stored = None if archive else self._dump_state(state, row["history_end"])
         changed = db.execute(
-            "UPDATE runs SET checkpoint=?,status=?,deadline=?,version=version+1,error=? WHERE id=? AND version=?",
-            (state.dump(), status, state.deadline, error, row["id"], row["version"]),
+            """UPDATE runs SET checkpoint=?,history_end=?,status=?,deadline=?,
+               version=version+1,error=? WHERE id=? AND version=?""",
+            (stored, row["history_end"], status, state.deadline, error, row["id"], row["version"]),
         )
         if not changed.rowcount:
             raise Conflict("任务状态已改变。")
-        details = {"status": status, "phase": state.phase, "step": state.steps}
-        call_id = None
-        # 已处理的调用已经移出待办列表，其 ID 从刚写入的工具结果取得。
-        if event in {"tool_completed", "tool_rejected", "denied", "manual_result"}:
-            call_id = state.messages[-1].tool_call_id
-        elif state.pending:
-            call_id = state.pending[0].id
-            if event == "tool_started":
-                details["tool"] = state.pending[0].name
-        if call_id:
-            # 事件订阅用摘要关联同一次调用，详细参数留在任务快照中。
-            details["call_ref"] = hashlib.sha256(call_id.encode()).hexdigest()[:16]
-        self.event(db, row["id"], event, details)
+        if archive:
+            session_id = row["session_id"]
+            head = db.execute("SELECT end_offset FROM session_history WHERE session_id=?", (session_id,)).fetchone()
+            start = head["end_offset"] if head else 0
+            end = self._append_history(db, session_id, row["id"], state, start)
+            self._finish_archive(db, row["id"], state, state.messages[state.history_size].text[:80], start, end)
+        self.event(db, row["id"], event, event_details(state, status, event))
 
     def save(self, row, state, status, event, error=""):
         """提交 Worker 的执行结果，并处理执行期间收到的取消请求。"""
@@ -165,13 +326,15 @@ class Store:
     def claim(self):
         """清理已超时的排队和待审批任务，再领取最早入队的任务。"""
         with self.connection(True) as db:
-            for row in db.execute("SELECT * FROM runs WHERE status IN ('queued','approval') AND deadline<=?", (time.time(),)).fetchall():
-                self.update(db, row, State.load(row["checkpoint"]), "expired", "expired", "任务已超时。")
-            row = db.execute("SELECT * FROM runs WHERE status='queued' ORDER BY rowid LIMIT 1").fetchone()
+            for row in db.execute("SELECT * FROM runs WHERE workspace=? AND status IN ('queued','approval') AND deadline<=?", (self.workspace, time.time())).fetchall():
+                self.update(db, row, self._load_state(row), "expired", "expired", "任务已超时。")
+            row = db.execute("SELECT * FROM runs WHERE workspace=? AND status='queued' ORDER BY rowid LIMIT 1", (self.workspace,)).fetchone()
             if row is None:
                 return None
             # 选中与标记为 running 在同一写事务内完成，防止重复领取。
-            self.update(db, row, State.load(row["checkpoint"]), "running", "claimed")
+            db.execute("UPDATE runs SET status='running',version=version+1 WHERE id=?", (row["id"],))
+            details = event_details(State.load(row["checkpoint"]), "running", "claimed")
+            self.event(db, row["id"], "claimed", details)
             return row["id"]
 
     def recover(self, registry):
@@ -180,19 +343,17 @@ class Store:
         可安全重放的工具重新入队。可能已产生副作用的调用等待人工核对。
         """
         with self.connection(True) as db:
-            for row in db.execute("SELECT * FROM runs WHERE status='running'").fetchall():
-                state = State.load(row["checkpoint"])
-                status = "queued"
-                if state.phase == "invoking":
-                    if state.invocation_replay_safe is True and registry.replay_safe(state.pending[0]):
+            for row in db.execute("SELECT * FROM runs WHERE workspace=? AND status IN ('running','approval')", (self.workspace,)).fetchall():
+                state = self._load_state(row)
+                if row["status"] == "approval":
+                    # 服务可能以更低权限重启，让执行端按新策略拒绝原待审批调用。
+                    if registry.permission(state.pending[0]) == Decision.DENY:
                         state.phase = "tool"
-                    else:
-                        status = state.phase = "uncertain"
-                elif state.phase == "request":
-                    # 上次请求可能已发出，重新调度时保留其预算预留。
-                    state.phase = "model"
-                if row["cancel_requested"] and status != "uncertain":
-                    status = "cancelled"
+                        self.update(db, row, state, "queued", "permission_changed")
+                    continue
+                status = checkpoint.recover_after_restart(
+                    state, registry.replay_safe, cancel_requested=bool(row["cancel_requested"]),
+                )
                 if status == "queued" and row["interrupt_requested_at"] is not None:
                     self._interrupt_checkpoint(db, row, state, row["interrupt_requested_at"])
                 else:
@@ -202,7 +363,7 @@ class Store:
         """核对审批标识和截止时间，再批准调用或将拒绝结果写入消息。"""
         with self.connection(True) as db:
             row = self.row(db, run_id)
-            state = State.load(row["checkpoint"])
+            state = self._load_state(row)
             if row["status"] != "approval" or state.binding() != binding:
                 raise Conflict("审批与当前待执行调用不匹配。")
             if time.time() >= state.deadline:
@@ -218,7 +379,7 @@ class Store:
         """记录人工核对的工具结果，再按取消标记决定入队或结束。"""
         with self.connection(True) as db:
             row = self.row(db, run_id)
-            state = State.load(row["checkpoint"])
+            state = self._load_state(row)
             if row["status"] != "uncertain" or state.binding() != binding:
                 raise Conflict("待核对调用已改变。")
             state.finish_call(ToolResult(state.pending[0].id, result, success))
@@ -230,7 +391,7 @@ class Store:
                 self._interrupt_checkpoint(db, self.row(db, run_id), state, row["interrupt_requested_at"])
 
     def _interrupt_checkpoint(self, db, row, state, requested_at):
-        state.interrupt(requested_at)
+        checkpoint.freeze_checkpoint(state, requested_at)
         self.update(db, row, state, "interrupted", "interrupted")
         db.execute("UPDATE runs SET interrupt_requested_at=NULL WHERE id=?", (row["id"],))
 
@@ -242,11 +403,9 @@ class Store:
                 row = self.row(db, row["redirect_id"])
             if row["status"] in TERMINAL or row["cancel_requested"] or row["interrupt_requested_at"] is not None:
                 return row["id"]
-            state = State.load(row["checkpoint"])
+            state = self._load_state(row)
             requested_at = time.time()
-            if row["status"] == "uncertain" or (
-                state.phase == "invoking" and state.invocation_replay_safe is not True
-            ):
+            if row["status"] == "uncertain" or checkpoint.has_unconfirmed_effect(state):
                 db.execute("UPDATE runs SET interrupt_requested_at=? WHERE id=?", (requested_at, row["id"]))
                 self.event(db, row["id"], "interrupt_requested", {"status": row["status"]})
             else:
@@ -263,7 +422,7 @@ class Store:
         tasks = []
         for row in rows:
             state = State.load(row["checkpoint"])
-            if state.can_continue:
+            if checkpoint.can_continue(state):
                 prompt = state.messages[state.history_size]
                 tasks.append({"run_id": row["id"], "prompt": prompt.text[:500], "steps": state.steps,
                               "tool_results": sum(isinstance(m, ToolResult) for m in state.messages[state.history_size:])})
@@ -278,18 +437,18 @@ class Store:
                 raise Conflict("本会话中没有这条可恢复任务。")
             if current["status"] != "running" or current["cancel_requested"] or current["interrupt_requested_at"] is not None:
                 raise Conflict("当前任务已停止。")
-            state = State.load(target["checkpoint"])
-            if not state.can_continue:
+            state = self._load_state(target)
+            if not checkpoint.can_continue(state):
                 raise Conflict("原任务的执行预算已耗尽。")
-            dispatch = State.load(current["checkpoint"])
+            dispatch = self._load_state(current)
             if dispatch.phase != "invoking" or not dispatch.pending:
                 raise Conflict("当前任务没有待处理的恢复调用。")
-            state.continue_with(dispatch.messages[:dispatch.history_size])
+            checkpoint.restore_checkpoint(state, dispatch.messages[:dispatch.history_size])
             dispatch.finish_call(ToolResult(dispatch.pending[0].id, "原任务已重新入队。", True))
             # 两条状态与事件一同提交，并阻止原执行线程写回旧检查点。
             self.update(db, current, dispatch, "redirected", "redirected")
             db.execute("UPDATE runs SET redirect_id=? WHERE id=?", (target_id, current_id))
-            self.update(db, target, state, "queued", "resumed")
+            self.update(db, {**target, "history_end": current["history_end"]}, state, "queued", "resumed")
 
     def cancel(self, run_id):
         """请求取消任务。重复请求可安全忽略，未确认的副作用仍须核对。"""
@@ -297,10 +456,8 @@ class Store:
             row = self.row(db, run_id)
             if row["status"] in TERMINAL or row["cancel_requested"]:
                 return
-            state = State.load(row["checkpoint"])
-            if row["status"] == "uncertain" or (
-                state.phase == "invoking" and state.invocation_replay_safe is not True
-            ):
+            state = self._load_state(row)
+            if row["status"] == "uncertain" or checkpoint.has_unconfirmed_effect(state):
                 # 此处不递增版本，让正在执行的 Worker 仍能提交该调用的结果。
                 db.execute("UPDATE runs SET cancel_requested=1 WHERE id=?", (run_id,))
                 self.event(db, run_id, "cancel_requested", {"status": row["status"]})
@@ -324,13 +481,17 @@ class Store:
 
     def public(self, run_id):
         """返回 API 查询所需的数据，待审批或待核对时附上当前调用。"""
-        row = self.snapshot(run_id)
-        state = State.load(row["checkpoint"])
-        data = {"run_id": run_id, "status": row["status"], "steps": state.steps,
+        with self.connection() as db:
+            row = self.row(db, run_id)
+        data = {"run_id": run_id, "status": row["status"], "error": row["error"],
                 "cancel_requested": bool(row["cancel_requested"]),
-                "interrupt_requested": row["interrupt_requested_at"] is not None,
-                "charged_tokens": state.tokens, "reported_tokens": state.actual_tokens,
-                "answer": state.answer, "error": row["error"]}
+                "interrupt_requested": row["interrupt_requested_at"] is not None}
+        if row["checkpoint"] is None:
+            return {**data, "steps": row["steps"], "charged_tokens": row["charged_tokens"],
+                    "reported_tokens": row["reported_tokens"], "answer": self.history.answer(row)}
+        state = State.load(row["checkpoint"])
+        data.update(steps=state.steps, charged_tokens=state.tokens, reported_tokens=state.actual_tokens,
+                    answer=state.answer)
         if row["redirect_id"]:
             with self.connection() as db:
                 event = db.execute(
@@ -338,7 +499,10 @@ class Store:
                 ).fetchone()
             data.update(resumed_run_id=row["redirect_id"], resume_after=event[0])
         if row["status"] in {"approval", "uncertain"}:
+            state = self._load_state(row)
             call = state.pending[0]
             data["pending"] = {"binding": state.binding(), "id": call.id, "tool": call.name,
                                "arguments": call.arguments}
+            if state.edit_preview is not None:
+                data["pending"]["preview"] = state.edit_preview
         return data

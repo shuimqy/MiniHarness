@@ -6,6 +6,8 @@ from pathlib import Path
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from harness.security.workspace import workspace_path
+
 
 class ListFilesArguments(BaseModel):
     model_config = ConfigDict(strict=True, extra="forbid", title="目录查询参数")
@@ -16,6 +18,7 @@ class ListFiles:
     """从指定工作区出发列出目录，识别符号链接和目录联接。"""
 
     replay_safe = True
+    operation = "read"
     name = "list_files"
     description = "列出工作区指定目录的直接子项，返回名称和类型，包括隐藏项。"
     parameters = ListFilesArguments
@@ -25,14 +28,8 @@ class ListFiles:
 
     def execute(self, arguments: ListFilesArguments) -> str:
         """检查路径边界，列出最多 2000 项，按名称排序后返回 JSON。"""
-        relative = Path(arguments.path)
-        if relative.anchor or (os.name == "nt" and ":" in arguments.path):
-            raise ValueError("请使用工作区内的相对路径。")
         try:
-            # 解析链接后再判断实际目录是否仍在工作区。
-            directory = (self.root / relative).resolve()
-            if not directory.is_relative_to(self.root):
-                raise ValueError("该路径超出工作区范围。")
+            directory = workspace_path(self.root, arguments.path)
             entries = []
             with os.scandir(directory) as children:
                 for child in children:

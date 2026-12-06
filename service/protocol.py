@@ -16,6 +16,14 @@ class StartTurn(RequestParams):
     timeout: int = Field(default=120, ge=1)
 
 
+class SessionList(RequestParams):
+    offset: int = Field(default=0, ge=0, le=(1 << 63) - 1)
+
+
+class SessionRef(RequestParams):
+    session_id: str = Field(min_length=1, max_length=128)
+
+
 class RunRef(RequestParams):
     run_id: str = Field(min_length=1, max_length=128)
 

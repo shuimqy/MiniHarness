@@ -5,12 +5,16 @@ from collections.abc import Callable, Sequence
 from pydantic import BaseModel, ValidationError
 
 from harness.core.protocols import Tool, ToolCall, ToolResult
+from harness.security.approval import ApprovalExpired
+from harness.security.policy import Decision, PermissionMode, tool_permission
+from harness.tools.filesystem.edit_file import EditFile, EditRejected
 
 
 class ToolRegistry:
     """按工具名查找实现，并提供审批和重放所需的工具属性。"""
 
-    def __init__(self, tools: Sequence[Tool]):
+    def __init__(self, tools: Sequence[Tool], *, mode: PermissionMode = PermissionMode.DEFAULT):
+        self.mode = PermissionMode(mode)
         self._by_name = {tool.name: tool for tool in tools}
         if len(self._by_name) != len(tools):
             raise ValueError("工具名称不能重复。")
@@ -20,10 +24,19 @@ class ToolRegistry:
         """返回本轮可向模型公开的工具。"""
         return tuple(self._by_name.values())
 
-    def requires_approval(self, call: ToolCall) -> bool:
-        """查询工具审批规则。未显式配置时，无法安全重放的工具须审批。"""
-        tool = self._by_name.get(call.name)
-        return tool is not None and getattr(tool, "requires_approval", not self.replay_safe(call))
+    def permission(self, call: ToolCall) -> Decision:
+        """按服务端选定的权限等级判断本次操作。"""
+        return tool_permission(self.mode, self._by_name.get(call.name))
+
+    def preview(self, call: ToolCall, arguments: BaseModel) -> dict[str, str] | ToolResult | None:
+        """为编辑生成审批预览，预检失败时返回对应的工具结果。"""
+        tool = self._by_name[call.name]
+        if isinstance(tool, EditFile):
+            try:
+                return tool.preview(arguments)
+            except (ValueError, OSError, RuntimeError) as exc:
+                return ToolResult(call.id, f"不能生成修改预览：{exc}", False)
+        return None
 
     def replay_safe(self, call: ToolCall) -> bool:
         """判断调用能否在进程恢复后重放。未知工具只会产生失败结果。"""
@@ -42,16 +55,24 @@ class ToolRegistry:
 
     def execute(
         self, call: ToolCall, on_start: Callable[[str, BaseModel], None] | None = None,
+        *, approved: bool = False, version: str | None = None,
     ) -> ToolResult:
         """校验参数并调用工具，在执行前通知可选的观察回调。"""
         arguments = self.validate(call)
         if isinstance(arguments, ToolResult):
             return arguments
         tool = self._by_name[call.name]
+        decision = self.permission(call)
+        if decision == Decision.DENY or (decision == Decision.ASK and not approved):
+            return ToolResult(call.id, "当前权限禁止执行，或本次调用尚未批准。", False)
         if on_start:
             on_start(call.name, arguments)
         try:
-            content = tool.execute(arguments)
+            content = tool.execute(arguments, version=version) if isinstance(tool, EditFile) else tool.execute(arguments)
+        except ApprovalExpired:
+            raise
+        except EditRejected as exc:
+            return ToolResult(call.id, str(exc), False)
         except ValueError as exc:
             if not self.replay_safe(call):
                 raise  # 有副作用的工具可能已经执行，交给运行时核对。

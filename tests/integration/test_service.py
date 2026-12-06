@@ -13,7 +13,7 @@ from harness.persistence.errors import Conflict
 from harness.persistence.store import Store
 from harness.runtime.state import State
 from harness.runtime.worker import execute, worker_lock
-from harness.tools.add import Add
+from harness.tools.math.add import Add
 from harness.tools.registry import ToolRegistry
 
 try:
@@ -26,6 +26,7 @@ except ModuleNotFoundError as exc:
 
 
 class Count(Add):
+    operation = "write"
     replay_safe = False
     name = "count"
 
@@ -74,6 +75,7 @@ class ServiceTests(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.path = Path(temp.name) / "runs.db"
         self.store = Store(self.path)
+        self.enterContext(patch.dict(os.environ, HARNESS_HOME=str(Path(temp.name) / "user-home")))
         self.client = TestClient(create_app(self.store, "local-test"), headers={"Authorization":"Bearer local-test"})
         self.addCleanup(self.client.close)
 

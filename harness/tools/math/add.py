@@ -14,6 +14,7 @@ class Add:
     """计算整数之和。重复执行不会产生额外副作用。"""
 
     replay_safe = True
+    operation = "compute"
     name = "add"
     description = "计算两个整数 a 和 b 的和。"
     parameters = AddArguments

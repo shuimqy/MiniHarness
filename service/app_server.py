@@ -1,21 +1,34 @@
 """App Server 的会话、任务控制及事件接口。"""
 
+from collections.abc import Callable
+from functools import partial
+
 from pydantic import ValidationError
 
+from harness.context.messages import with_user_memory
 from harness.persistence.errors import Conflict, QuotaExceeded
 from harness.persistence.store import TERMINAL, Store
 from harness.tools.registry import ToolRegistry
-from service.protocol import Decision, EventQuery, RequestError, Resolution, RunRef, StartTurn
-from service.task_tools import ListInterruptedTasks, ResumeTask
+from harness.tools.tasks.recovery import ListInterruptedTasks, ResumeTask
+from service.protocol import Decision, EventQuery, RequestError, Resolution, RunRef, SessionList, SessionRef, StartTurn
+
+
+SYSTEM_PROMPT = (
+    "你是 MiniHarness 本地助手。根据用户的问题作答，需要时使用提供的工具。"
+    "用户长期记忆在各工作区共享。可保存用户确认的长期偏好和约定；有项目范围的约定要注明适用项目。"
+)
 
 
 class AppServer:
     """为各种客户端提供相同的任务操作，执行端从同一个库领取任务。"""
 
-    def __init__(self, store: Store):
+    def __init__(self, store: Store, *, read_memory: Callable[[], str] | None = None):
         self._store = store
+        self._read_memory = read_memory
         self._methods = {
-            "turn/start": (StartTurn, self._start),
+            "session/list": (SessionList, self._list_sessions),
+            "session/open": (SessionRef, self._open_session),
+            "turn/start": (StartTurn, self.start_turn),
             "turn/status": (RunRef, self._status),
             "turn/interrupt": (RunRef, self._interrupt),
             "turn/approve": (Decision, self._approve),
@@ -43,8 +56,20 @@ class AppServer:
         except QuotaExceeded as exc:
             raise RequestError("quota", str(exc)) from exc
 
-    def _start(self, params: StartTurn) -> dict:
-        return {"run_id": self._store.submit(**params.model_dump())}
+    def _list_sessions(self, params: SessionList) -> dict:
+        return self._store.list_sessions(params.offset)
+
+    def _open_session(self, params: SessionRef) -> dict:
+        try:
+            return self._store.session_preview(params.session_id)
+        except KeyError as exc:
+            raise RequestError("not_found", "当前工作区没有这个会话。") from exc
+
+    def start_turn(self, params: StartTurn) -> dict:
+        """每轮加载共享的用户记忆，再由 Store 读取本会话已完成的对话历史。"""
+        document = self._read_memory() if self._read_memory else ""
+        prompt = with_user_memory(SYSTEM_PROMPT, document, params.max_tokens)
+        return {"run_id": self._store.submit(**params.model_dump(), system_prompt=prompt)}
 
     def _status(self, params: RunRef) -> dict:
         snapshot = self._store.public(params.run_id)
@@ -60,8 +85,10 @@ class AppServer:
         session_id = row["session_id"]
         if session_id is None or not self._store.interrupted_tasks(session_id):
             return registry
-        return ToolRegistry([*registry.tools, ListInterruptedTasks(self._store, session_id),
-                             ResumeTask(self._store, row["id"])])
+        list_tasks = partial(self._store.interrupted_tasks, session_id)
+        resume_task = partial(self._store.continue_run, row["id"])
+        return ToolRegistry([*registry.tools, ListInterruptedTasks(list_tasks), ResumeTask(resume_task)],
+                            mode=registry.mode)
 
     def _approve(self, params: Decision) -> dict:
         self._store.decision(params.run_id, params.binding, params.allow)

@@ -1,10 +1,11 @@
 """读取工作区内的 UTF-8 文本，为模型提供带行号、可续读的片段。"""
 
 import json
-import os
 from pathlib import Path
 
 from pydantic import BaseModel, ConfigDict, Field
+
+from harness.security.workspace import check_file_content, readable_file
 
 
 class ReadArguments(BaseModel):
@@ -21,25 +22,15 @@ class ReadFile:
     description = "读取 UTF-8 文本，返回带行号的内容和下一段起始行号。"
     parameters = ReadArguments
     replay_safe = True
+    operation = "read"
 
     def __init__(self, root: Path):
         self.root = root.resolve(strict=True)
 
     def execute(self, args: ReadArguments) -> str:
         """从指定行开始读取，返回文本行和续读位置，读取受限时抛出错误。"""
-        relative = Path(args.path)
-        if relative.anchor or (os.name == "nt" and ":" in args.path):
-            raise ValueError("请使用工作区内的相对路径。")
         try:
-            path = (self.root / relative).resolve(strict=True)
-            if not path.is_relative_to(self.root):
-                raise ValueError("文件超出工作区范围。")
-            # 同时检查用户输入与解析后的路径，覆盖用链接访问受限目录的情况。
-            parts = {part.lower() for part in (*relative.parts, *path.relative_to(self.root).parts)}
-            if any(part.startswith(".env") for part in parts) or parts & {".git", ".ssh", ".aws", ".miniharness"}:
-                raise ValueError("禁止读取凭据或内部状态文件。")
-            if path.suffix.lower() in {".pem", ".key", ".p12", ".pfx"} or path.name.lower().startswith("id_"):
-                raise ValueError("禁止读取密钥文件。")
+            path = readable_file(self.root, args.path)
             if not path.is_file():
                 raise ValueError("请选择普通文本文件。")
             with path.open("rb") as stream:
@@ -49,8 +40,7 @@ class ReadFile:
             raise ValueError("文件不存在或无法读取。") from None
         if len(raw) > 1024 * 1024:
             raise ValueError("文件超过 1 MiB 读取上限。")
-        if b"\x00" in raw or b"PRIVATE KEY-----" in raw:
-            raise ValueError("无法读取二进制文件或私钥。")
+        check_file_content(raw)
         try:
             lines = raw.decode("utf-8-sig").splitlines()
         except UnicodeDecodeError:

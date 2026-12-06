@@ -14,7 +14,9 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from harness.persistence.errors import Conflict, QuotaExceeded
 from harness.persistence.store import TERMINAL
-from service.config import store_from_env
+from service.config import store_from_env, user_memory
+from service.app_server import AppServer
+from service.protocol import StartTurn
 
 
 class Submit(BaseModel):
@@ -42,6 +44,8 @@ def create_app(store=None, token=None):
     if not secret:
         raise RuntimeError("请设置 HARNESS_API_TOKEN。")
     store = store or store_from_env()
+    memory = user_memory(read_only=True)
+    server = AppServer(store, read_memory=memory.document)
 
     def authenticate(authorization: Annotated[str | None, Header()] = None):
         """核对 Bearer 令牌。此依赖应用到所有任务路由。"""
@@ -75,8 +79,7 @@ def create_app(store=None, token=None):
 
     @app.post("/runs", status_code=202)
     def submit(body: Submit):
-        # 提交请求只入队，实际执行由独立 Worker 负责。
-        return {"run_id": store.submit(**body.model_dump())}
+        return server.start_turn(StartTurn(**body.model_dump()))
 
     @app.get("/runs/{run_id}")
     def status(run_id: str):

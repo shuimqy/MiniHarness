@@ -7,7 +7,7 @@ from unittest.mock import Mock, patch
 
 from harness.core.protocols import Message, ModelResponse, ToolCall, ToolResult
 from harness.runtime.loop import run
-from harness.tools.read_file import ReadArguments, ReadFile
+from harness.tools.filesystem.read_file import ReadArguments, ReadFile
 from service.config import tools_for
 
 
