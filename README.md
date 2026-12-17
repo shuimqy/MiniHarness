@@ -1,12 +1,17 @@
 # MiniHarness
 
-MiniHarness 是在个人电脑上供单用户运行的 Python Agent Harness。终端客户端、App Server、Harness Core、工具与 SQLite 都在本机运行。默认模型请求发往 DeepSeek。本地工具可以列出目录、读取和编辑 UTF-8 文件，并执行整数加法。
+MiniHarness 是一套本地运行的 Python Agent 框架。你可以在桌面画布上把文件和笔记连到任务，查看工具调用、审批文件修改，也可以在终端里完成同样的任务。执行中断后，可以从检查点继续。默认模型请求发往 DeepSeek。
 
-CLI 是当前的用户入口。App Server 监听本机回环地址，多个终端可以连接同一实例。如果将来需要本地网页界面，FastAPI 只在 `interfaces/api` 中作为可选的本机 HTTP 接入。
+[桌面端启动](#桌面画布) · [终端启动](#本地对话) · [会话与存储](#会话任务与归档)
+
+![桌面端示例：画布上的文件、任务与结果节点，以及右侧对话中的工具调用](frontend/desktop/preview.png)
+
+CLI 和 Electron 桌面端通过本机回环地址上的 JSON Lines 接口连接 App Server。多个终端可以连接同一独立实例。FastAPI 只在 `interfaces/api` 中作为可选的本机 HTTP 接入。
 
 ```text
-CLI → 本地 JSON Lines 接口 → App Server → Harness Core → 本地工具
-                                           └────────────→ SQLite 检查点与事件
+Electron 界面 → preload → 主进程 ─┐
+                                ├→ 本地 JSON Lines → App Server → Harness Core → 本地工具
+CLI ────────────────────────────┘                       └→ SQLite 检查点与事件、JSONL 会话历史
 ```
 
 App Server 在自己的进程内启动 Worker 线程。`harness/runtime/worker.py` 从 SQLite 队列领取任务，调用 `runtime/engine.py` 每次推进一个步骤，并提交检查点和事件。一次连续执行在领取时还原内存状态，每步核对版本和中断标记。运行一次 CLI 即可启动这条执行链。
@@ -27,6 +32,37 @@ App Server 在自己的进程内启动 Worker 线程。`harness/runtime/worker.p
 | `harness/persistence/` | App Server 处理任务请求、Worker 保存执行进度时调用 | 在同一个 SQLite 事务中提交任务状态、检查点和对应事件 |
 
 系统指令位于模型输入的开头。每次请求保留当前任务目标及本轮已发生的所有调用和结果，剩余预算按最近的完整对话轮次分配。预算不足时可以省略较早的历史轮次。若系统指令、当前任务消息和工具定义本身已超出预算，任务按预算耗尽结束。裁剪只影响该次请求。检查点保存本轮消息和系统指令，并通过会话 ID 与该任务的历史截止字节位置引用此前的完整轮次。恢复时，最新会话历史接在原任务目标和工具记录之前。
+
+## 桌面画布
+
+在项目根目录用 Node.js 24、npm 和 uv 启动，当前终端需要设置 `DEEPSEEK_API_KEY`。首次安装会下载 Electron。
+
+```powershell
+uv sync --locked
+npm.cmd --prefix frontend/desktop ci
+npm.cmd --prefix frontend/desktop start
+```
+
+再次打开已构建的版本可运行 `npm.cmd --prefix frontend/desktop run desktop`。首次启动时点击「选择工作区」指定文件夹。以后自动打开上次手动选择的目录，点击顶部文件夹可切换工作区。若目录已移走，启动时会重新显示选择页。
+
+### 在画布上执行任务
+
+1. 从左侧拖入一个 UTF-8 文件，或用底部工具栏添加笔记和任务。按住 Ctrl 多选或在空白处框选。右侧输入框显示本轮引用，点击引用可移除。
+2. 在右侧输入「总结选中的文件」，或从文件节点右侧拖线到任务卡左侧，填写任务后点击「执行」。任务卡会同时引用选中的节点和连入该卡的节点。
+3. 文件引用只传递相对路径。批准读取后，模型才能看到文件内容。展开工具名称可查看参数与结果。修改文件时可先检查差异，再选择「允许一次」或「拒绝」。
+4. 回复会生成结果节点。点击消息旁的图钉也能把单条消息固定到画布。执行中按 Esc 中断，点击「继续任务」恢复原任务。
+
+### 关闭与重新打开
+
+桌面端为所选工作区独占启动本地服务。如果 CLI 已占用同一任务库，先退出该 CLI。切换工作区或关闭窗口时，桌面端请求中断活动任务。重新打开后，可在对应会话中继续任务。若写操作的结果尚未确认，请核对实际变化后再提交结果。
+
+| 数据 | 保存位置 |
+|---|---|
+| 上次选择的目录、当前画布、节点、连线、缩放、视角和输入草稿 | Electron 用户数据目录，Windows 下通常为 `%APPDATA%\miniharness-desktop\` |
+| 任务状态、检查点与事件 | 工作区内的 `.miniharness/runs.sqlite3` |
+| 已归档的对话、工具调用及结果 | 工作区内的 `.miniharness/runs.sqlite3.sessions/` |
+
+画布按工作区绝对路径和会话 ID 关联。仅复制工作区目录时，画布布局和草稿仍保留在原电脑的 Electron 用户数据目录。
 
 ## 本地对话
 
@@ -107,7 +143,16 @@ uv run mini-harness-server --port 8765
 uv run mini-harness --connect 8765 --session my-session
 ```
 
-本地协议按行交换 JSON，会话选择器通过 `session/list` 列表和 `session/open` 预览切换会话。任务操作包括 `turn/start`、`turn/status`、`turn/events`、`turn/interrupt`、`turn/approve` 和 `turn/resume`。事件按 ID 补读。每个数据库由一套执行端领取任务，连接独立 App Server 的客户端退出后，服务仍可继续处理队列。
+本地协议按行交换 JSON。每个数据库由一套执行端领取任务，连接独立 App Server 的客户端退出后，服务仍可继续处理队列。
+
+| 接口 | 用途 |
+|---|---|
+| `workspace/list` | 列出工作区相对目录的直接子项 |
+| `session/list`、`session/open`、`session/turns` | 列出会话、预览对话、分页查看任务和工具记录 |
+| `turn/start`、`turn/status`、`turn/events` | 创建任务、查询状态、按事件 ID 补读执行进度 |
+| `turn/approve` | 批准或拒绝当前工具调用 |
+| `turn/interrupt`、`turn/continue` | 中断任务、按原任务 ID 继续执行 |
+| `turn/resume` | 提交待核对工具的实际执行结果 |
 
 对话中恢复原任务时，模型可以调用 `list_interrupted_tasks` 和 `resume_task`。存储层在同一事务中将当前轮次转交给原任务，并将原任务重新入队。Worker 按原任务 ID 继续执行，复用检查点里已有的工具结果。
 
@@ -118,6 +163,7 @@ uv run mini-harness --connect 8765 --session my-session
 ```powershell
 uv run python -m unittest discover -s tests/unit -v
 uv run python -m unittest discover -s tests/integration -v
+npm.cmd --prefix frontend/desktop run build
 ```
 
 默认集成测试通过本机连接验证文件读取、审批、任务中断、自然语言恢复与会话历史。

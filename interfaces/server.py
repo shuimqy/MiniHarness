@@ -27,6 +27,7 @@ def main():
     parser = argparse.ArgumentParser(description="运行本地 MiniHarness App Server")
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--child", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--pause-on-exit", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     key = os.getenv("DEEPSEEK_API_KEY")
     token = os.getenv(TOKEN_ENV)
@@ -63,6 +64,8 @@ def main():
             pass
         finally:
             stop.set()
+            if args.child and args.pause_on_exit:
+                store.interrupt_active()
             worker.join(timeout=2)
 
 

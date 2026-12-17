@@ -10,7 +10,7 @@ import sqlite3
 import time
 import uuid
 from contextlib import contextmanager
-from dataclasses import replace
+from dataclasses import asdict, replace
 from pathlib import Path
 
 from harness.context.messages import system_prefix
@@ -211,6 +211,45 @@ class Store:
         return {"sessions": [dict(row) for row in rows[:20]],
                 "next_offset": offset + 20 if len(rows) > 20 else None}
 
+    def turn_page(self, session_id, before=None):
+        """按最近活动分页，恢复较早任务后也能在首页看到它的审批请求。"""
+        turns = []
+        size = 0
+        with self.connection() as db:
+            rows = db.execute("""
+                WITH activity AS (
+                    SELECT run_id, MAX(events.id) AS cursor FROM events
+                    JOIN runs ON runs.id=events.run_id WHERE workspace=? AND session_id=?
+                    GROUP BY run_id
+                )
+                SELECT cursor, runs.* FROM activity JOIN runs ON runs.id=activity.run_id
+                WHERE (? IS NULL OR cursor < ?) ORDER BY cursor DESC LIMIT 21
+            """, (self.workspace, session_id, before, before))
+            for row in rows:
+                if len(turns) == 20:
+                    return {"turns": turns, "before": turns[-1]["cursor"]}
+                if row["checkpoint"] is None:
+                    records = self.history.records(session_id, row["completed_end"], row["completed_start"])
+                    try:
+                        _, end, record = next(records)
+                        if end != row["completed_end"] or record["run_id"] != row["id"]:
+                            raise Conflict("任务与归档位置不匹配。")
+                        messages = record["messages"]
+                    finally:
+                        records.close()
+                    tokens = row["reported_tokens"]
+                else:
+                    state = State.load(row["checkpoint"])
+                    messages = [asdict(item) for item in state.messages[state.history_size:]]
+                    tokens = state.actual_tokens
+                turn = dict(cursor=row["cursor"], run_id=row["id"], status=row["status"],
+                            messages=messages, error=row["error"], tokens=tokens, target=row["redirect_id"])
+                size += len(json.dumps(turn, ensure_ascii=False).encode())
+                if turns and size > 1500000:
+                    return {"turns": turns, "before": turns[-1]["cursor"]}
+                turns.append(turn)
+        return {"turns": turns, "before": None}
+
     def session_preview(self, session_id):
         """从已提交历史中取最近对话预览，并附上最近尚未完成的任务。"""
         with self.connection(True) as db:
@@ -395,6 +434,16 @@ class Store:
         self.update(db, row, state, "interrupted", "interrupted")
         db.execute("UPDATE runs SET interrupt_requested_at=NULL WHERE id=?", (row["id"],))
 
+    def interrupt_active(self):
+        """桌面端关闭独占服务时冻结工作区任务，保留待人工核对的调用。"""
+        with self.connection() as db:
+            rows = db.execute(
+                "SELECT id FROM runs WHERE workspace=? AND status IN ('queued','running','approval')",
+                (self.workspace,),
+            ).fetchall()
+        for row in rows:
+            self.interrupt(row["id"])
+
     def interrupt(self, run_id):
         """冻结任务的检查点。遇到无法安全重试的工具时，先等结果或人工核对。"""
         with self.connection(True) as db:
@@ -427,6 +476,28 @@ class Store:
                 tasks.append({"run_id": row["id"], "prompt": prompt.text[:500], "steps": state.steps,
                               "tool_results": sum(isinstance(m, ToolResult) for m in state.messages[state.history_size:])})
         return tasks
+
+    def resume_interrupted(self, run_id):
+        """用户明确选定中断任务时，在同一事务内核对会话并恢复原任务。"""
+        with self.connection(True) as db:
+            row = self.row(db, run_id)
+            session = row["session_id"]
+            if row["workspace"] != self.workspace or not session or row["status"] != "interrupted":
+                raise Conflict("当前工作区没有这条可恢复任务。")
+            active = db.execute(
+                "SELECT 1 FROM runs WHERE session_id=? AND status IN ('queued','running','approval','uncertain')",
+                (session,),
+            ).fetchone()
+            if active:
+                raise Conflict("该会话已有任务正在执行或等待处理。")
+            if db.execute("SELECT count(*) FROM runs WHERE status IN ('queued','running','approval','uncertain')").fetchone()[0] >= 64:
+                raise QuotaExceeded("活跃任务已达到上限。")
+            state = self._load_state(row)
+            if not checkpoint.can_continue(state):
+                raise Conflict("原任务的执行预算已耗尽。")
+            end = self._history_end(db, session)
+            checkpoint.restore_checkpoint(state, self.history.read(session, end))
+            self.update(db, {**row, "history_end": end}, state, "queued", "resumed")
 
     def continue_run(self, current_id, target_id):
         """原子地结束发起恢复的这一轮，并让同一会话的旧任务重新入队。"""

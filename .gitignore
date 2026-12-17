@@ -4,3 +4,5 @@
 .env
 __pycache__/
 *.pyc
+frontend/desktop/node_modules/
+frontend/desktop/dist/

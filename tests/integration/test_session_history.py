@@ -13,9 +13,47 @@ from harness.runtime.state import State
 from harness.runtime.worker import run_queue
 from harness.tools.math.add import Add
 from harness.tools.registry import ToolRegistry
+from service.app_server import AppServer
+from service.protocol import RequestError
 
 
 class SessionHistoryTests(unittest.TestCase):
+    def test_desktop_resume_and_turn_pages(self):
+        with tempfile.TemporaryDirectory() as root:
+            db = Path(root) / "runs.db"
+            store = Store(db, workspace=root)
+            app = AppServer(store)
+            session = {"session_id": "desktop"}
+            first = app.request("turn/start", {**session, "prompt": "计算"})["run_id"]
+            store.interrupt_active()
+            other = AppServer(Store(db, workspace=Path(root) / "other"))
+            self.assertEqual(other.request("session/turns", session)["turns"], [])
+            with self.assertRaises(RequestError):
+                other.request("turn/continue", {"run_id": first})
+            for i in range(20):
+                app.request("turn/start", {**session, "prompt": str(i)})
+                with self.assertRaises(RequestError):
+                    app.request("turn/continue", {"run_id": first})
+                store.interrupt_active()
+
+            app.request("turn/continue", {"run_id": first})
+            self.assertEqual(store.claim(), first)
+            row, state = store.execution_state(first)
+            state.messages.extend([Message("assistant", calls=(ToolCall("c", "add", "{}"),)),
+                                   ToolResult("c", "5", True), Message("assistant", "五")])
+            state.answer = "五"
+            store.save(row, state, "completed", "completed")
+            page = app.request("session/turns", session)
+            self.assertEqual(len(page["turns"]), 20)
+            latest = page["turns"][0]
+            self.assertEqual(latest["run_id"], first)
+            self.assertEqual(latest["messages"][0]["role"], "user")
+            self.assertEqual(latest["messages"][2]["content"], "5")
+            older = app.request("session/turns", {**session, "before": page["before"]})
+            self.assertEqual(len(older["turns"]), 1)
+            self.assertIsNone(older["before"])
+            self.assertEqual(older["turns"][0]["messages"][0]["text"], "0")
+
     def test_migrate_then_retry_completed_turn(self):
         with tempfile.TemporaryDirectory() as root:
             store = Store(Path(root) / "runs.db")

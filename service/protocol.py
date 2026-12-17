@@ -24,6 +24,14 @@ class SessionRef(RequestParams):
     session_id: str = Field(min_length=1, max_length=128)
 
 
+class TurnPage(SessionRef):
+    before: int | None = Field(default=None, ge=1, le=(1 << 63) - 1)
+
+
+class Directory(RequestParams):
+    path: str = Field(default=".", min_length=1, max_length=4096)
+
+
 class RunRef(RequestParams):
     run_id: str = Field(min_length=1, max_length=128)
 

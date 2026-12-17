@@ -2,6 +2,8 @@
 
 from collections.abc import Callable
 from functools import partial
+import json
+from pathlib import Path
 
 from pydantic import ValidationError
 
@@ -9,6 +11,8 @@ from harness.context.messages import with_user_memory
 from harness.persistence.errors import Conflict, QuotaExceeded
 from harness.persistence.store import TERMINAL, Store
 from harness.tools.registry import ToolRegistry
+from harness.tools.filesystem.list_files import ListFiles, ListFilesArguments
+from service.protocol import Directory, TurnPage
 from harness.tools.tasks.recovery import ListInterruptedTasks, ResumeTask
 from service.protocol import Decision, EventQuery, RequestError, Resolution, RunRef, SessionList, SessionRef, StartTurn
 
@@ -28,6 +32,9 @@ class AppServer:
         self._methods = {
             "session/list": (SessionList, self._list_sessions),
             "session/open": (SessionRef, self._open_session),
+            "session/turns": (TurnPage, self._turns),
+            "workspace/list": (Directory, self._directory),
+            "turn/continue": (RunRef, self._continue),
             "turn/start": (StartTurn, self.start_turn),
             "turn/status": (RunRef, self._status),
             "turn/interrupt": (RunRef, self._interrupt),
@@ -58,6 +65,20 @@ class AppServer:
 
     def _list_sessions(self, params: SessionList) -> dict:
         return self._store.list_sessions(params.offset)
+
+    def _directory(self, params: Directory) -> dict:
+        try:
+            listing = ListFiles(Path(self._store.workspace))
+            return {"entries": json.loads(listing.execute(ListFilesArguments(path=params.path)))}
+        except (ValueError, OSError) as exc:
+            raise RequestError("invalid_path", str(exc)) from exc
+
+    def _turns(self, params: TurnPage) -> dict:
+        return self._store.turn_page(params.session_id, params.before)
+
+    def _continue(self, params: RunRef) -> dict:
+        self._store.resume_interrupted(params.run_id)
+        return self._status(params)
 
     def _open_session(self, params: SessionRef) -> dict:
         try:
