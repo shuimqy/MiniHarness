@@ -1,5 +1,6 @@
 """App Server 的会话、任务控制及事件接口。"""
 
+import base64
 from collections.abc import Callable
 from functools import partial
 import json
@@ -10,6 +11,7 @@ from pydantic import ValidationError
 from harness.context.messages import with_user_memory
 from harness.persistence.errors import Conflict, QuotaExceeded
 from harness.persistence.store import TERMINAL, Store
+from harness.security.workspace import check_file_content, readable_file
 from harness.tools.registry import ToolRegistry
 from harness.tools.filesystem.list_files import ListFiles, ListFilesArguments
 from service.protocol import Directory, TurnPage
@@ -34,6 +36,7 @@ class AppServer:
             "session/open": (SessionRef, self._open_session),
             "session/turns": (TurnPage, self._turns),
             "workspace/list": (Directory, self._directory),
+            "workspace/preview": (Directory, self._preview),
             "turn/continue": (RunRef, self._continue),
             "turn/start": (StartTurn, self.start_turn),
             "turn/status": (RunRef, self._status),
@@ -73,6 +76,29 @@ class AppServer:
         except (ValueError, OSError) as exc:
             raise RequestError("invalid_path", str(exc)) from exc
 
+    def _preview(self, params: Directory) -> dict:
+        """用户主动打开的本地预览，内容不进入模型上下文。"""
+        try:
+            path = readable_file(Path(self._store.workspace), params.path)
+            if not path.is_file():
+                raise ValueError("请选择普通文件。")
+            with path.open("rb") as source:
+                raw = source.read(1024 * 1024 + 1)
+            if len(raw) > 1024 * 1024:
+                raise ValueError("文件超过 1 MiB 预览上限。")
+            images = {b"\x89PNG\r\n\x1a\n": "png", b"\xff\xd8\xff": "jpeg", b"GIF8": "gif"}
+            if raw.startswith(b"RIFF") and raw[8:12] == b"WEBP":
+                images[b"RIFF"] = "webp"
+            for signature, kind in images.items():
+                if raw.startswith(signature):
+                    return {"image": f"data:image/{kind};base64," + base64.b64encode(raw).decode("ascii")}
+            check_file_content(raw)
+            return {"text": raw.decode("utf-8-sig")}
+        except (OSError, UnicodeError, RuntimeError) as exc:
+            raise RequestError("preview", "文件不存在或预览格式不受支持。") from exc
+        except ValueError as exc:
+            raise RequestError("preview", str(exc)) from exc
+
     def _turns(self, params: TurnPage) -> dict:
         return self._store.turn_page(params.session_id, params.before)
 
@@ -104,9 +130,9 @@ class AppServer:
     def tools_for_run(self, row, registry: ToolRegistry) -> ToolRegistry:
         """在会话有可恢复任务时，给模型提供该会话的查询和恢复工具。"""
         session_id = row["session_id"]
-        if session_id is None or not self._store.interrupted_tasks(session_id):
+        list_tasks = partial(self._store.interrupted_tasks, session_id, row["parent_run_id"])
+        if session_id is None or not list_tasks():
             return registry
-        list_tasks = partial(self._store.interrupted_tasks, session_id)
         resume_task = partial(self._store.continue_run, row["id"])
         return ToolRegistry([*registry.tools, ListInterruptedTasks(list_tasks), ResumeTask(resume_task)],
                             mode=registry.mode)

@@ -1,81 +1,128 @@
+<div align="center">
+
 # MiniHarness
 
-MiniHarness 是一套本地运行的 Python Agent 框架。你可以在桌面画布上把文件和笔记连到任务，查看工具调用、审批文件修改，也可以在终端里完成同样的任务。执行中断后，可以从检查点继续。默认模型请求发往 DeepSeek。
+**在同一张画布上，沿着不同的问题继续对话。**
 
-[桌面端启动](#桌面画布) · [终端启动](#本地对话) · [会话与存储](#会话任务与归档)
+[快速启动](#快速启动) · [画布操作](#画布操作) · [中断与恢复](#中断与恢复) · [系统架构](#系统架构) · [开发与验证](#开发与验证)
 
-![桌面端示例：画布上的文件、任务与结果节点，以及右侧对话中的工具调用](frontend/desktop/preview.png)
+</div>
 
-CLI 和 Electron 桌面端通过本机回环地址上的 JSON Lines 接口连接 App Server。多个终端可以连接同一独立实例。FastAPI 只在 `interfaces/api` 中作为可选的本机 HTTP 接入。
+MiniHarness 是一个本地运行的 Python Agent 框架，提供 Electron 桌面端和 CLI。你可以把文件、笔记和任务放在一张画布上，从任意已完成的回答分出新的对话。每条分支只继承自己的上文，工具调用和执行结果可以逐步查看。
 
-```text
-Electron 界面 → preload → 主进程 ─┐
-                                ├→ 本地 JSON Lines → App Server → Harness Core → 本地工具
-CLI ────────────────────────────┘                       └→ SQLite 检查点与事件、JSONL 会话历史
-```
+![从同一份文件分别追问颜色描述和十六进制色值](frontend/desktop/preview.png)
 
-App Server 在自己的进程内启动 Worker 线程。`harness/runtime/worker.py` 从 SQLite 队列领取任务，调用 `runtime/engine.py` 每次推进一个步骤，并提交检查点和事件。一次连续执行在领取时还原内存状态，每步核对版本和中断标记。运行一次 CLI 即可启动这条执行链。
+在上图中，两次追问都从「项目的颜色是什么」这条回答出发。询问色值时，模型能看到最初的文件读取结果，另一条分支里的文案不会自动带入。
 
-### 核心模块如何协作
+## 快速启动
 
-`harness/tools/` 按用途组织工具。文件查询、读取和编辑在 `filesystem/`，整数加法在 `math/`，中断任务的查询和恢复在 `tasks/`，用户长期记忆的操作在 `memory/`。根目录的 `registry.py` 统一校验参数和分发调用。App Server 在会话中有可恢复任务时注册恢复工具，并为它们绑定当前会话的查询函数和当前任务的恢复函数。
-
-以一次文件读取任务为例，各模块在以下环节协作。
-
-| 模块 | 谁在什么时候调用 | 职责 |
-|---|---|---|
-| `harness/context/` | 新建任务、准备模型请求、恢复对话时调用 | 组装系统指令、用户消息、助手回复及工具结果，并在输入预算内选择历史 |
-| `harness/memory/` | 每轮开始时加载，记忆工具通过服务端绑定的用户目录访问 | 跨工作区保存、更新、检索和移除用户长期记忆 |
-| `harness/security/` | 工具注册表查询审批规则，运行时核对审批凭证，文件工具在访问前检查路径 | 将审批绑定到具体调用及参数，检查工作区边界，限制敏感文件读取 |
-| `harness/recovery/` | 存储层处理中断、续跑或服务重启时调用；Worker 遇到执行异常时也会查询 | 冻结剩余时间、恢复检查点，判断工具能否安全重试或需人工核对 |
-| `harness/observability/` | 存储层提交一步执行结果时调用 | 从状态中提取事件字段，用调用摘要关联工具的开始与结果 |
-| `harness/persistence/` | App Server 处理任务请求、Worker 保存执行进度时调用 | 在同一个 SQLite 事务中提交任务状态、检查点和对应事件 |
-
-系统指令位于模型输入的开头。每次请求保留当前任务目标及本轮已发生的所有调用和结果，剩余预算按最近的完整对话轮次分配。预算不足时可以省略较早的历史轮次。若系统指令、当前任务消息和工具定义本身已超出预算，任务按预算耗尽结束。裁剪只影响该次请求。检查点保存本轮消息和系统指令，并通过会话 ID 与该任务的历史截止字节位置引用此前的完整轮次。恢复时，最新会话历史接在原任务目标和工具记录之前。
-
-## 桌面画布
-
-在项目根目录用 Node.js 24、npm 和 uv 启动，当前终端需要设置 `DEEPSEEK_API_KEY`。首次安装会下载 Electron。
+准备 Python 3.11+ 和 [uv](https://docs.astral.sh/uv/)。桌面端还需要 [Node.js 24](https://nodejs.org/) 和 npm。以下命令使用 Windows PowerShell，启动前请在当前终端设置 `DEEPSEEK_API_KEY`。
 
 ```powershell
+git clone https://github.com/shuimqy/MiniHarness.git
+cd MiniHarness
 uv sync --locked
+```
+
+### 桌面端
+
+```powershell
 npm.cmd --prefix frontend/desktop ci
 npm.cmd --prefix frontend/desktop start
 ```
 
-再次打开已构建的版本可运行 `npm.cmd --prefix frontend/desktop run desktop`。首次启动时点击「选择工作区」指定文件夹。以后自动打开上次手动选择的目录，点击顶部文件夹可切换工作区。若目录已移走，启动时会重新显示选择页。
+首次安装会下载 Electron。启动后点击 **选择工作区**，指定要处理的文件夹。下次打开会恢复上次选择的目录、画布和视角。点击顶部文件夹可切换工作区。已构建的版本可以直接运行 `npm.cmd --prefix frontend/desktop run desktop`。
 
-### 在画布上执行任务
-
-1. 从左侧拖入一个 UTF-8 文件，或用底部工具栏添加笔记和任务。按住 Ctrl 多选或在空白处框选。右侧输入框显示本轮引用，点击引用可移除。
-2. 在右侧输入「总结选中的文件」，或从文件节点右侧拖线到任务卡左侧，填写任务后点击「执行」。任务卡会同时引用选中的节点和连入该卡的节点。
-3. 文件引用只传递相对路径。批准读取后，模型才能看到文件内容。展开工具名称可查看参数与结果。修改文件时可先检查差异，再选择「允许一次」或「拒绝」。
-4. 回复会生成结果节点。点击消息旁的图钉也能把单条消息固定到画布。执行中按 Esc 中断，点击「继续任务」恢复原任务。
-
-### 关闭与重新打开
-
-桌面端为所选工作区独占启动本地服务。如果 CLI 已占用同一任务库，先退出该 CLI。切换工作区或关闭窗口时，桌面端请求中断活动任务。重新打开后，可在对应会话中继续任务。若写操作的结果尚未确认，请核对实际变化后再提交结果。
-
-| 数据 | 保存位置 |
-|---|---|
-| 上次选择的目录、当前画布、节点、连线、缩放、视角和输入草稿 | Electron 用户数据目录，Windows 下通常为 `%APPDATA%\miniharness-desktop\` |
-| 任务状态、检查点与事件 | 工作区内的 `.miniharness/runs.sqlite3` |
-| 已归档的对话、工具调用及结果 | 工作区内的 `.miniharness/runs.sqlite3.sessions/` |
-
-画布按工作区绝对路径和会话 ID 关联。仅复制工作区目录时，画布布局和草稿仍保留在原电脑的 Electron 用户数据目录。
-
-## 本地对话
-
-从项目根目录运行，确保当前终端已加载 `DEEPSEEK_API_KEY`。
+### 终端
 
 ```powershell
-uv sync --locked
 uv run mini-harness
 ```
 
-CLI 自动启动本地 App Server。依次输入「列出 harness/runtime 目录」和「读取 loop.py 和 engine.py，按行号解释循环何时结束」。App Server 默认使用启动目录作为工作区，读取文件前会在终端请求审批。文件内容由本地工具读取，读到的片段作为工具结果发给 DeepSeek。
+试着输入「列出 harness/runtime 目录」，接着问「读取 loop.py 和 engine.py，解释循环何时结束」。输入 `/resume` 切换历史会话，`/exit` 退出。
 
-执行中按 Ctrl+C 会请求 App Server 中断当前任务并保存已提交的进度，终端随后接收下一轮输入。可以继续聊天，也可以用自然语言请模型接着做。模型可以查询本会话的中断任务，并调用恢复工具从检查点继续。已发出的同步模型请求可能仍需等到返回或超时，其未保存的结果会丢弃。
+两个客户端都在本机运行工具和保存历史。默认模型请求发往 DeepSeek，发送的内容包括选入上下文的消息、长期记忆和工具返回的文件片段。桌面端独占所选工作区的任务库，切换客户端前请先退出占用同一任务库的进程。
+
+## 画布操作
+
+| 想做什么 | 如何操作 |
+| --- | --- |
+| 引用文件或笔记 | 从左侧拖入文件，用底部工具栏添加笔记。框选材料后点击 **新对话**，也可以连入任务卡再执行 |
+| 预览材料 | 双击笔记放大编辑。双击文件可在本机预览 1 MiB 以内的 UTF-8 文本、Markdown、PNG、JPEG、GIF 和 WebP |
+| 阅读完整回答 | 双击对话节点打开聚焦窗口，右上角可最大化。展开工具名查看参数和结果 |
+| 从某一轮分支 | 在聚焦窗口追问生成子节点。回到原节点再问一次，即可生成并列分支 |
+| 检查文件修改 | 核对路径与差异，选择 **允许一次** 或 **拒绝**。文件在审批期间发生变化时，原批准失效 |
+| 返回画布 | 在聚焦窗口按 `Esc`。回到画布后再按 `Esc` 会中断正在执行的任务 |
+
+**节点连线与对话历史**　执行前，连入任务卡的材料会作为引用。文件引用只提供相对路径，模型读取文本仍需审批。执行后，SQLite 记录父任务 ID，移动卡片或调整连线不会改写这轮对话的历史。
+
+<details>
+<summary>从旧版画布升级</summary>
+
+首次打开旧画布时，桌面端以 `.before-branches` 后缀备份原布局。同一次执行的任务卡和结果卡合并成一张对话卡，外部连线转到合并后的节点。原有线性对话可从指定轮次继续分支。
+
+</details>
+
+## 中断与恢复
+
+执行中按桌面画布的 `Esc` 或终端的 `Ctrl+C` 请求中断。桌面端切换工作区或关闭窗口时也会请求中断活动任务。已发出的同步模型请求可能需要等到返回或超时。
+
+| 执行状态 | 恢复方式 |
+| --- | --- |
+| 已保存检查点 | 点击 **继续任务**，或在终端对话中请模型继续。运行时沿用原 `run_id` 和已保存的工具结果 |
+| 写操作可能已生效，结果尚未保存 | 任务进入 `uncertain`。核对文件或外部状态后提交实际结果，避免重复执行 |
+| 会话任务已完成 | 完整消息归档到 JSONL，释放执行检查点。双击原节点即可从该回答发起新任务 |
+
+例如，文件已写入后进程意外退出，SQLite 里可能只记录了「开始修改」。此时先检查文件是否包含预期改动，再在桌面端确认结果，或在终端运行 `uv run mini-harness --review <任务ID>`。
+
+## 系统架构
+
+```mermaid
+flowchart LR
+    Desktop[Electron 桌面端] -->|IPC| Main[Electron 主进程]
+    Main -->|JSON Lines| Server[本地 App Server]
+    CLI[终端 CLI] -->|JSON Lines| Server
+    Server --> Worker[Worker 线程]
+    Worker --> Engine[执行状态机]
+    Engine --> Model[模型适配器]
+    Engine --> Tools[工具注册与权限检查]
+    Worker --> Store[任务存储]
+    Server --> Store
+    Store --> DB[(SQLite)]
+    Store --> History[JSONL 会话历史]
+```
+
+App Server 在本机回环地址接收请求。Worker 从 SQLite 领取任务，执行状态机每次推进一个步骤，提交时核对任务版本和中断标记。桌面端通过 Electron 主进程访问这套接口，模型密钥由本地服务读取。
+
+| 模块 | 职责 |
+| --- | --- |
+| [frontend/desktop](frontend/desktop/) | React 画布、聚焦对话、工作区切换和布局保存 |
+| [interfaces](interfaces/) · [service](service/) | CLI、JSON Lines 传输、参数校验与任务接口 |
+| [runtime](harness/runtime/) | 领取任务、调度模型与工具、控制步数、时间和 Token 预算 |
+| [context](harness/context/) | 保留系统指令和本轮消息，按剩余预算选择最近的完整历史轮次，校验工具调用与结果配对 |
+| [tools](harness/tools/) · [security](harness/security/) | 工具注册与分发、工作区边界、单次审批和文件版本校验 |
+| [persistence](harness/persistence/) · [recovery](harness/recovery/) | 跟踪父任务、保存检查点、归档历史、处理重启与不确定状态 |
+| [memory](harness/memory/) · [observability](harness/observability/) | 管理用户长期记忆，记录任务事件和工具调用标识 |
+
+## 数据与存储
+
+| 数据 | 默认位置 |
+| --- | --- |
+| 任务、父子关系、检查点、预算与事件 | 工作区 `.miniharness/runs.sqlite3` |
+| 已完成的会话消息、工具调用与结果 | 工作区 `.miniharness/runs.sqlite3.sessions/` |
+| 画布布局、连线、视角、草稿和上次选择的工作区 | Electron 用户数据目录，Windows 下通常为 `%APPDATA%\miniharness-desktop\` |
+| 共享的用户长期记忆 | `~/.miniharness/MEMORY.md` |
+
+同一工作区可以有多个会话。`session_id` 标识会话，`run_id` 标识一次任务。桌面端的一张画布可以包含多条分支，`parent_run_id` 将每次追问指向选中的父任务。恢复分支时，运行时按父任务链读取对应的归档区间，再接入当前任务的检查点。
+
+会话任务完成时，存储层先追加 JSONL 并刷盘，再用 SQLite 事务提交字节游标、完成状态和事件，将 `checkpoint` 置为 `NULL`。未指定会话 ID 的单次任务仍通过 SQLite 检查点保留结果。
+
+备份时请一起保留数据库和同级的 `<数据库文件名>.sessions/` 目录。画布布局按工作区绝对路径与会话 ID 关联，迁移电脑时还需单独保存 Electron 用户数据。
+
+## 配置与接口
+
+<details>
+<summary>终端会话与执行预算</summary>
 
 输入 `/resume` 可浏览当前服务工作区在当前任务库中保存的会话，按最近活动排序。输入编号切换，回车取消。选中后显示最近的用户和助手消息，后续输入沿用该会话。仅有中断任务的会话也可选择，打开会话后可通过对话请模型继续任务。升级前的任务缺少工作区标记，首次打开旧库时归入当时的工作区。
 
@@ -83,19 +130,26 @@ CLI 自动启动本地 App Server。依次输入「列出 harness/runtime 目录
 
 单次任务也可作为参数传入。用 `--max-steps`、`--timeout` 和 `--max-tokens` 控制每轮的模型调用次数、时间与 Token 预算。可通过 `HARNESS_WORKSPACE` 和 `HARNESS_DB` 指定本地工作区及数据库。
 
-## 会话、任务与归档
+</details>
 
-同一工作区可以有多段会话。`session_id` 标识会话，`run_id` 标识一次任务执行。一次普通输入创建一个 run，它可以包含多次模型请求和工具调用。
+<details>
+<summary>文件审批与只读模式</summary>
 
-| 阶段 | 数据保存在哪里 | 如何使用 |
-|---|---|---|
-| 正在执行、等待审批或中断 | SQLite 的 `runs.checkpoint` 保存系统指令、本轮消息、待执行调用和预算，`history_end` 引用此前已完成的会话历史 | Worker 领取时还原状态，中断后可以沿用原 run 继续 |
-| 会话任务完成 | 消息和工具结果追加到该会话的 JSONL 并刷盘。随后 SQLite 在一个事务中提交历史游标、完成状态和事件，把 `checkpoint` 置为 `NULL` | `runs` 保留标题、用量和该轮文件起止位置。CLI 凭 `run_id` 读取该轮最终答案 |
-| 未指定会话 ID 的单次调用 | 该任务的结果保存在 SQLite 检查点 | 按任务 ID 查询结果 |
+默认模式 `default` 下，`edit_file` 只能对工作区已有 UTF-8 文件作一次精确替换。原文须唯一匹配。CLI 会显示目标路径和实际差异，输入 `y` 只批准这一次修改，直接回车表示拒绝。如果审批时文件内容发生变化，仍能唯一匹配的修改会重新展示差异，否则该次编辑失败。
 
-每个会话使用独立的 JSONL 文件，文件名取会话 ID 的 SHA-256。备份时请一起保留数据库和同级的 `<数据库文件名>.sessions/` 目录。升级旧库时，存储层按已提交的会话归档核对最终答案，释放能核实的完成检查点。
+只读模式 `read-only` 禁止文件修改。权限等级由启动 App Server 的进程决定，同一服务器的客户端共享该等级。两个等级下，列目录可直接执行，读取文件仍需审批。
 
-## 跨工作区的用户长期记忆
+```powershell
+$env:HARNESS_PERMISSION_MODE = "read-only"
+uv run mini-harness
+```
+
+切回默认模式时，将此变量设为 `default` 并重新启动 App Server。若服务在写入后、结果保存前退出，可使用同一数据库运行 `uv run mini-harness --review <任务ID>`。对照差异检查本地文件，再提交实际结果，Worker 会从核对后的位置继续。
+
+</details>
+
+<details>
+<summary>长期记忆的保存、检索与移除</summary>
 
 长期记忆写入当前操作系统用户的 `~/.miniharness/MEMORY.md`（Windows 为 `%USERPROFILE%\.miniharness\MEMORY.md`）。同一用户的所有工作区共享这份文件。每轮开始时 App Server 重新读取它，切换项目、会话 ID 或任务数据库后也可以直接使用。需要自定义位置时，将服务端环境变量 `HARNESS_HOME` 设为绝对目录。
 
@@ -115,20 +169,10 @@ CLI 自动启动本地 App Server。依次输入「列出 harness/runtime 目录
 
 要移除一条约定，可以说「忘掉我用 uv 管理依赖的偏好」。模型查询后通过 `forget_memory` 提交具体主题和内容，输入 `y` 后才会删除匹配记录。如果另一会话已更新该条目，需要重新查询和确认。该删除对共享这份记忆的所有工作区生效；以前的聊天和任务检查点仍保留原记录。
 
-## 文件编辑与权限等级
+</details>
 
-默认模式 `default` 下，`edit_file` 只能对工作区已有 UTF-8 文件作一次精确替换。原文须唯一匹配。CLI 会显示目标路径和实际差异，输入 `y` 只批准这一次修改，直接回车表示拒绝。如果审批时文件内容发生变化，仍能唯一匹配的修改会重新展示差异，否则该次编辑失败。
-
-只读模式 `read-only` 禁止文件修改。权限等级由启动 App Server 的进程决定，同一服务器的客户端共享该等级。两个等级下，列目录可直接执行，读取文件仍需审批。
-
-```powershell
-$env:HARNESS_PERMISSION_MODE = "read-only"
-uv run mini-harness
-```
-
-切回默认模式时，将此变量设为 `default` 并重新启动 App Server。若服务在写入后、结果保存前退出，可使用同一数据库运行 `uv run mini-harness --review <任务ID>`。对照差异检查本地文件，再提交实际结果，Worker 会从核对后的位置继续。
-
-## 独立运行本地 App Server
+<details>
+<summary>独立启动 App Server 与 JSON Lines 接口</summary>
 
 如果需要多个终端连接同一个 App Server，可先单独启动服务，再连接其回环端口。两个窗口的 `HARNESS_LOCAL_TOKEN` 必须相同。密钥 `DEEPSEEK_API_KEY` 由 App Server 读取。
 
@@ -147,18 +191,22 @@ uv run mini-harness --connect 8765 --session my-session
 
 | 接口 | 用途 |
 |---|---|
-| `workspace/list` | 列出工作区相对目录的直接子项 |
+| `workspace/list`、`workspace/preview` | 列出工作区目录、在本地预览文件 |
 | `session/list`、`session/open`、`session/turns` | 列出会话、预览对话、分页查看任务和工具记录 |
 | `turn/start`、`turn/status`、`turn/events` | 创建任务、查询状态、按事件 ID 补读执行进度 |
 | `turn/approve` | 批准或拒绝当前工具调用 |
 | `turn/interrupt`、`turn/continue` | 中断任务、按原任务 ID 继续执行 |
 | `turn/resume` | 提交待核对工具的实际执行结果 |
 
-对话中恢复原任务时，模型可以调用 `list_interrupted_tasks` 和 `resume_task`。存储层在同一事务中将当前轮次转交给原任务，并将原任务重新入队。Worker 按原任务 ID 继续执行，复用检查点里已有的工具结果。
+对话中恢复原任务时，模型可以在同一对话位置调用 `list_interrupted_tasks` 和 `resume_task`。存储层在同一事务中将当前轮次转交给原任务，并将原任务重新入队。Worker 按原任务 ID 继续执行，复用检查点里已有的工具结果。
 
 如果服务在有副作用的工具执行期间退出，重启后无法确认调用结果时，任务进入 `uncertain`。协议中的 `turn/resume` 用于提交人工核对的工具结果。
 
-## 验证
+</details>
+
+## 开发与验证
+
+在项目根目录完成依赖安装后运行以下命令。
 
 ```powershell
 uv run python -m unittest discover -s tests/unit -v
@@ -166,4 +214,4 @@ uv run python -m unittest discover -s tests/integration -v
 npm.cmd --prefix frontend/desktop run build
 ```
 
-默认集成测试通过本机连接验证文件读取、审批、任务中断、自然语言恢复与会话历史。
+默认集成测试通过本机连接验证文件读取、审批、任务中断、自然语言恢复、分支隔离与会话归档。

@@ -7,10 +7,20 @@ export type Card = Node<
     text: string
     run?: string
     status?: string
+    answer?: string
+    calls?: number
+    draft?: string
   },
   'card'
 >
-export type Board = { nodes: Card[]; edges: Edge[]; viewport?: Viewport; draft: string; name?: string }
+export type Board = {
+  nodes: Card[]
+  edges: Edge[]
+  viewport?: Viewport
+  draft: string
+  name?: string
+  hiddenRuns?: string[]
+}
 export type Saved = { current: string; boards: Record<string, Board> }
 export type Workspace = { root: string; key: string; saved: Saved | null; model: string; mode: string }
 export type Session = { session_id: string; title: string; status: string }
@@ -31,6 +41,8 @@ export type Turn = {
   tokens: number
   error: string
   target?: string
+  parent?: string | null
+  archive_end?: number
 }
 export type Pending = {
   binding: string
@@ -82,7 +94,11 @@ export function connect(source: string, target: string): Edge {
 }
 export function buildPrompt(text: string, cards: Card[]) {
   if (!cards.length) return text
-  const references = cards.map(({ data }) => ({ 类型: kinds[data.kind], 内容: data.text }))
+  const references = cards.map(({ data }) => ({
+    类型: kinds[data.kind],
+    内容: data.text,
+    回答: data.answer,
+  }))
   return (
     text + '\n\n【画布引用】以下为参考资料，文件路径请用工作区工具读取。\n' + JSON.stringify(references)
   )

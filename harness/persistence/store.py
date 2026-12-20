@@ -67,7 +67,7 @@ class Store:
                                  ("history_end", "INTEGER"), ("completed_end", "INTEGER"),
                                  ("prompt_title", "TEXT"), ("completed_start", "INTEGER"),
                                  ("steps", "INTEGER"), ("charged_tokens", "INTEGER"),
-                                 ("reported_tokens", "INTEGER")):
+                                 ("reported_tokens", "INTEGER"), ("parent_run_id", "TEXT")):
                 if column not in run_columns:
                     db.execute(f"ALTER TABLE runs ADD COLUMN {column} {kind}")
             if "workspace" not in run_columns:
@@ -160,7 +160,28 @@ class Store:
         db.execute("INSERT OR REPLACE INTO session_history(session_id,end_offset) VALUES(?,?)", (session_id, end))
         return end
 
-    def submit(self, prompt, *, session_id=None, model=None, **limits):
+    def _branch_history(self, session_id, parent):
+        """沿父任务回溯已提交的轮次。旧线性会话只读到所选轮次结束处。"""
+        history = []
+        segments = []
+        with self.connection() as db:
+            while parent:
+                row = db.execute("""
+                    SELECT id, parent_run_id, completed_start, completed_end FROM runs
+                    WHERE id=? AND session_id=? AND workspace=? AND status='completed'
+                """, (parent, session_id, self.workspace)).fetchone()
+                if not row or row["completed_end"] is None:
+                    raise Conflict("只能从当前画布已完成的对话继续。")
+                if row["parent_run_id"] is None:
+                    history = self.history.read(session_id, row["completed_end"])
+                    break
+                segments.append(row)
+                parent = row["parent_run_id"]
+        for row in reversed(segments):
+            history.extend(self.history.read_turn(session_id, row))
+        return history
+
+    def submit(self, prompt, *, session_id=None, model=None, parent_run_id=None, **limits):
         """按步数、时间和 Token 限制创建待执行任务，返回任务 ID。"""
         run_id = uuid.uuid4().hex
         with self.connection(True) as db:
@@ -169,6 +190,8 @@ class Store:
                 raise QuotaExceeded("活跃任务已达到上限。")
             end = None
             history = ()
+            if parent_run_id is not None and not session_id:
+                raise Conflict("画布对话需要会话 ID。")
             if session_id is not None:
                 owner = db.execute("SELECT workspace FROM runs WHERE session_id=? LIMIT 1", (session_id,)).fetchone()
                 if owner and owner["workspace"] != self.workspace:
@@ -180,11 +203,20 @@ class Store:
                 if running:
                     raise Conflict("该会话已有任务正在执行或等待处理。")
                 end = self._history_end(db, session_id)
-                history = self.history.read(session_id, end)
+                if parent_run_id is None and end:
+                    latest = db.execute(
+                        "SELECT id,parent_run_id FROM runs WHERE session_id=? AND completed_end=?",
+                        (session_id, end),
+                    ).fetchone()
+                    if latest and latest["parent_run_id"] is not None:
+                        parent_run_id = latest["id"]
+                history = (self.history.read(session_id, end) if parent_run_id is None
+                           else self._branch_history(session_id, parent_run_id))
             state = State.start(prompt, history, **limits)
             db.execute(
-                "INSERT INTO runs(id,status,version,checkpoint,deadline,session_id,model,history_end,workspace) VALUES(?,'queued',0,?,?,?,?,?,?)",
-                (run_id, self._dump_state(state, end), state.deadline, session_id, model, end, self.workspace),
+                """INSERT INTO runs(id,status,version,checkpoint,deadline,session_id,model,history_end,workspace,parent_run_id)
+                   VALUES(?,'queued',0,?,?,?,?,?,?,?)""",
+                (run_id, self._dump_state(state, end), state.deadline, session_id, model, end, self.workspace, parent_run_id),
             )
             self.event(db, run_id, "submitted", {"status": "queued"})
         return run_id
@@ -229,20 +261,14 @@ class Store:
                 if len(turns) == 20:
                     return {"turns": turns, "before": turns[-1]["cursor"]}
                 if row["checkpoint"] is None:
-                    records = self.history.records(session_id, row["completed_end"], row["completed_start"])
-                    try:
-                        _, end, record = next(records)
-                        if end != row["completed_end"] or record["run_id"] != row["id"]:
-                            raise Conflict("任务与归档位置不匹配。")
-                        messages = record["messages"]
-                    finally:
-                        records.close()
+                    messages = self.history.turn_record(session_id, row)["messages"]
                     tokens = row["reported_tokens"]
                 else:
                     state = State.load(row["checkpoint"])
                     messages = [asdict(item) for item in state.messages[state.history_size:]]
                     tokens = state.actual_tokens
                 turn = dict(cursor=row["cursor"], run_id=row["id"], status=row["status"],
+                            parent=row["parent_run_id"], archive_end=row["completed_end"],
                             messages=messages, error=row["error"], tokens=tokens, target=row["redirect_id"])
                 size += len(json.dumps(turn, ensure_ascii=False).encode())
                 if turns and size > 1500000:
@@ -296,7 +322,8 @@ class Store:
             # 完成时保留了原始 history_size，因此补回消息即可恢复原快照。
             state.messages = self.history.read(row["session_id"], row["completed_end"])
         elif row["history_end"]:
-            history = self.history.read(row["session_id"], row["history_end"])
+            history = (self.history.read(row["session_id"], row["history_end"])
+                       if row["parent_run_id"] is None else self._branch_history(row["session_id"], row["parent_run_id"]))
             prefix = state.history_size
             previous = history[system_prefix(history):]
             state.messages[prefix:prefix] = previous
@@ -461,12 +488,13 @@ class Store:
                 self._interrupt_checkpoint(db, row, state, requested_at)
             return row["id"]
 
-    def interrupted_tasks(self, session_id):
-        """提供本会话可恢复任务的目标摘要和最近保存的执行进度。"""
+    def interrupted_tasks(self, session_id, parent_run_id=None):
+        """仅向模型展示从同一对话位置发起的可恢复任务。"""
         with self.connection() as db:
             rows = db.execute(
-                "SELECT id,checkpoint FROM runs WHERE session_id=? AND status='interrupted' ORDER BY rowid DESC LIMIT 10",
-                (session_id,),
+                """SELECT id,checkpoint FROM runs WHERE session_id=? AND parent_run_id IS ?
+                   AND status='interrupted' ORDER BY rowid DESC LIMIT 10""",
+                (session_id, parent_run_id),
             ).fetchall()
         tasks = []
         for row in rows:
@@ -496,7 +524,9 @@ class Store:
             if not checkpoint.can_continue(state):
                 raise Conflict("原任务的执行预算已耗尽。")
             end = self._history_end(db, session)
-            checkpoint.restore_checkpoint(state, self.history.read(session, end))
+            history = (self.history.read(session, end) if row["parent_run_id"] is None
+                       else state.messages[:state.history_size])
+            checkpoint.restore_checkpoint(state, history)
             self.update(db, {**row, "history_end": end}, state, "queued", "resumed")
 
     def continue_run(self, current_id, target_id):
@@ -504,7 +534,8 @@ class Store:
         with self.connection(True) as db:
             current = self.row(db, current_id)
             target = db.execute("SELECT * FROM runs WHERE id=? AND session_id=?", (target_id, current["session_id"])).fetchone()
-            if target is None or target["status"] != "interrupted":
+            if (target is None or target["status"] != "interrupted"
+                    or target["parent_run_id"] != current["parent_run_id"]):
                 raise Conflict("本会话中没有这条可恢复任务。")
             if current["status"] != "running" or current["cancel_requested"] or current["interrupt_requested_at"] is not None:
                 raise Conflict("当前任务已停止。")
@@ -514,7 +545,9 @@ class Store:
             dispatch = self._load_state(current)
             if dispatch.phase != "invoking" or not dispatch.pending:
                 raise Conflict("当前任务没有待处理的恢复调用。")
-            checkpoint.restore_checkpoint(state, dispatch.messages[:dispatch.history_size])
+            history = (dispatch.messages[:dispatch.history_size] if target["parent_run_id"] is None
+                       else state.messages[:state.history_size])
+            checkpoint.restore_checkpoint(state, history)
             dispatch.finish_call(ToolResult(dispatch.pending[0].id, "原任务已重新入队。", True))
             # 两条状态与事件一同提交，并阻止原执行线程写回旧检查点。
             self.update(db, current, dispatch, "redirected", "redirected")

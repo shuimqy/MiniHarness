@@ -530,25 +530,6 @@ main {
   display: flex;
   flex-direction: column;
 }
-.suggestions {
-  margin-top: auto;
-  display: flex;
-  flex-direction: column;
-  align-items: start;
-  gap: 8px;
-}
-.suggestions button {
-  font-size: 12px;
-  border: 1px solid #e6e6ed;
-  color: #656574;
-  padding: 7px 10px;
-  border-radius: 9px;
-}
-.suggestions svg {
-  width: 13px;
-  color: #9e9eaf;
-}
-.earlier,
 .progress {
   color: #828297;
   font-size: 12px;
@@ -871,4 +852,177 @@ summary {
   color: #858591;
   text-align: center;
   margin: auto;
+}
+.material.conversation {
+  width: 324px;
+  padding: 16px 18px;
+  box-shadow:
+    0 3px 12px #24263909,
+    0 1px 3px #24263908;
+}
+.material header button + button {
+  margin-left: 0;
+}
+.material .cardBody {
+  max-height: none;
+  overflow: hidden;
+  cursor: pointer;
+  user-select: none;
+}
+.cardBody strong,
+.cardBody p {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+}
+.cardBody strong {
+  font-size: 15px;
+  font-weight: 600;
+}
+.cardBody p {
+  border-top: 1px solid var(--line);
+  margin: 12px 0 0;
+  padding-top: 10px;
+  color: #555663;
+  -webkit-line-clamp: 4;
+}
+.cardBody button {
+  padding: 4px 0;
+  font-size: 12px;
+  color: #777687;
+  margin-top: 10px;
+}
+.focus {
+  width: min(910px, 88vw);
+  height: min(850px, 86vh);
+  max-width: none;
+  max-height: none;
+  padding: 0;
+  border: 1px solid #dad9e4;
+  border-radius: 18px;
+  box-shadow: 0 24px 86px #25213b25;
+  color: inherit;
+  overflow: hidden;
+}
+.focus::backdrop {
+  background: #1f193c30;
+  backdrop-filter: blur(4px);
+}
+.focus.max {
+  width: 100vw;
+  height: calc(100vh - 48px);
+  margin: 48px 0 0;
+  border-radius: 0;
+}
+.focus > section {
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+}
+.focus .heading {
+  flex-shrink: 0;
+  padding: 14px 22px;
+}
+.focus .heading span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.focus .heading button + button {
+  margin-left: 0;
+}
+.focus .chat {
+  width: 100%;
+  flex: 1;
+  border: 0;
+}
+.focus .log,
+.preview,
+.noteEditor,
+.pinned {
+  padding: 28px 7%;
+  overflow: auto;
+  line-height: 1.85;
+  font-size: 16px;
+  overflow-wrap: anywhere;
+}
+.focus .log {
+  position: relative;
+}
+.focus .turn {
+  flex-shrink: 0;
+}
+.dialogError {
+  margin: 12px 6%;
+  color: #ba342d;
+}
+.focus .heading button {
+  flex-shrink: 0;
+}
+.focus .log .message {
+  font-size: 16px;
+  line-height: 1.85;
+}
+.focus .log pre,
+.preview pre {
+  max-height: none;
+  padding: 16px;
+  font-size: 14px;
+  line-height: 1.65;
+}
+.focus .log h1,
+.preview h1 {
+  font-size: 23px;
+}
+.focus .log h2,
+.preview h2 {
+  font-size: 20px;
+}
+.focus .log h3,
+.preview h3 {
+  font-size: 17px;
+}
+.focus .composer,
+.focus .approval {
+  margin: 0 6% 22px;
+}
+.focus .composer {
+  padding: 14px 16px;
+  flex-shrink: 0;
+}
+.focus .composer textarea {
+  height: 62px;
+  font-size: 15px;
+}
+.focus .approval {
+  flex-shrink: 0;
+  max-height: 38%;
+}
+.focus .log .tool {
+  margin: 12px 0;
+}
+.focus .log .tool pre {
+  font-size: 13px;
+}
+.focus .turn + .turn {
+  border-top: 1px solid var(--line);
+  padding-top: 20px;
+}
+.noteEditor {
+  background: #fff9de;
+  flex: 1;
+}
+.preview {
+  flex: 1;
+}
+.preview img {
+  display: block;
+  max-width: 100%;
+  max-height: 100%;
+  margin: auto;
+  object-fit: contain;
+}
+.pinned {
+  max-height: 60%;
 }

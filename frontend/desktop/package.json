@@ -1,5 +1,6 @@
 {
   "name": "miniharness-desktop",
+  "description": "MiniHarness 桌面端，支持画布分支对话、工具审批与任务续跑。",
   "version": "0.1.0",
   "private": true,
   "main": "electron/main.cjs",

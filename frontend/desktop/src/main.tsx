@@ -13,7 +13,6 @@ import {
   LayoutGrid,
   MessageSquare,
   PanelLeft,
-  PanelRight,
   Pencil,
   Plus,
   RefreshCw,
@@ -22,7 +21,9 @@ import {
 } from 'lucide-react'
 import '@xyflow/react/dist/style.css'
 import './style.css'
-import { Canvas } from './Canvas'
+import { Canvas, RichText } from './Canvas'
+import { Focus } from './Focus'
+import { branch, mergeLegacy, nextPosition, syncCards } from './branches'
 import { Chat } from './Chat'
 import { active, blank, buildPrompt, connect, label, makeCard, statuses, uuid } from './types'
 import type {
@@ -69,9 +70,17 @@ function App() {
         <Desktop key={workspace.key} workspace={workspace} choose={() => open(true)} warn={setError} />
       ) : (
         <div className="splash">
-          <div className="brand"><div className="logo"><Layers /></div>MiniHarness</div>
+          <div className="brand">
+            <div className="logo">
+              <Layers />
+            </div>
+            MiniHarness
+          </div>
           {!loading && (
-            <button className="primary" onClick={() => open(true)}><FolderOpen />选择工作区</button>
+            <button className="primary" onClick={() => open(true)}>
+              <FolderOpen />
+              选择工作区
+            </button>
           )}
         </div>
       )}
@@ -92,10 +101,18 @@ type DesktopProps = { workspace: Workspace; choose: () => void; warn: (s: string
 type SessionList = { sessions: Session[]; next_offset: number | null }
 
 function Desktop({ workspace, choose, warn }: DesktopProps) {
-  const [saved, setSaved] = useState<Saved>(() => workspace.saved || { current: uuid(), boards: {} })
+  const [saved, setSaved] = useState<Saved>(() => {
+    if (!workspace.saved) return { current: uuid(), boards: {} }
+    return {
+      ...workspace.saved,
+      boards: Object.fromEntries(
+        Object.entries(workspace.saved.boards).map(([key, b]) => [key, mergeLegacy(b)]),
+      ),
+    }
+  })
   const [sessions, setSessions] = useState<Session[]>([])
   const [side, setSide] = useState(true)
-  const [chat, setChat] = useState(true)
+  const [compose, setCompose] = useState(0)
   const [folder, setFolder] = useState('.')
   const [entries, setEntries] = useState<Entry[]>([])
   const [files, setFiles] = useState(true)
@@ -220,8 +237,9 @@ function Desktop({ workspace, choose, warn }: DesktopProps) {
             <Pencil />
           </button>
         )}
-        <button className="rightToggle" title="切换对话" onClick={() => setChat(!chat)}>
-          <PanelRight />
+        <button className="rightToggle" title="新对话" onClick={() => setCompose((c) => c + 1)}>
+          <MessageSquare />
+          新对话
         </button>
       </div>
       <div className="body">
@@ -232,7 +250,7 @@ function Desktop({ workspace, choose, warn }: DesktopProps) {
               新建画布
             </button>
             <div className="sectionTitle">
-              会话
+              画布
               <button
                 title="刷新"
                 onClick={() => {
@@ -307,8 +325,7 @@ function Desktop({ workspace, choose, warn }: DesktopProps) {
               update,
               request,
               id,
-              chat,
-              setChat,
+              compose,
               fileToAdd,
               setFileToAdd,
               setInFlight,
@@ -377,8 +394,7 @@ type ViewProps = {
   update: (change: (b: Board) => Board) => void
   request: Request
   id: string
-  chat: boolean
-  setChat: (b: boolean) => void
+  compose: number
   model: string
   fileToAdd: string
   setFileToAdd: (s: string) => void
@@ -392,28 +408,37 @@ function SessionView(p: ViewProps) {
   const { board, update, request, id, report } = p
   const [turns, setTurns] = useState<Turn[]>([])
   const [pending, setPending] = useState<Pending>()
-  const [before, setBefore] = useState<number | null>(null)
+  const [focus, setFocus] = useState<string | null>(null)
+  const focused = board.nodes.find((n) => n.id === focus)
+  const priorCompose = useRef(p.compose)
+  useEffect(() => {
+    if (priorCompose.current !== p.compose) focusChat()
+    priorCompose.current = p.compose
+  }, [p.compose])
   const [sending, setSending] = useState(false)
+  const [dialogError, setDialogError] = useState('')
+  useEffect(() => setDialogError(''), [focus])
+  function showError(err: unknown) {
+    if (focus) setDialogError(failure(err))
+    else report(err)
+  }
   const [version, setVersion] = useState(0)
-  const [count, setCount] = useState(1)
+
   const input = useRef<HTMLTextAreaElement>(null)
   const flow = useReactFlow<Card>()
   const lastState = useRef('')
-  const results = board.nodes.filter((n) => n.data.kind === 'result').length
-  const previousResults = useRef(results)
-  useEffect(() => {
-    const added = results > previousResults.current
-    previousResults.current = results
-    if (!added) return
-    const timer = setTimeout(() => flow.fitView({ padding: 0.1, maxZoom: 1, duration: 200 }), 80)
-    return () => clearTimeout(timer)
-  }, [results])
-  const selection = board.nodes.filter((n) => n.selected)
+  const approvalShown = useRef('')
+  const nodesRef = useRef(board.nodes)
+  nodesRef.current = board.nodes
   const running = turns.find((t) => active(t.status))
   const busy = sending || !!running
+  const path = branch(turns, focused?.data.run)
+  const selection = board.nodes.filter((n) => n.selected && n.id !== focus && !focused?.data.run)
   function focusChat() {
-    p.setChat(true)
-    requestAnimationFrame(() => input.current?.focus())
+    setFocus('new')
+  }
+  function open(key: string) {
+    setFocus(key)
   }
   function place(kind: 'chat' | 'file', text: string) {
     const box = document.querySelector('.react-flow')!.getBoundingClientRect()
@@ -449,12 +474,11 @@ function SessionView(p: ViewProps) {
       try {
         const rows: Turn[] = []
         let cursor: number | null = null
-        for (let i = 0; i < count; i++) {
+        do {
           const page: Page = await request('session/turns', { session_id: id, before: cursor })
           rows.push(...page.turns)
           cursor = page.before
-          if (!cursor) break
-        }
+        } while (cursor && !cancelled)
         if (cancelled) return
         const current = rows.find((t) => active(t.status))
         const needsDecision = current && ['approval', 'uncertain'].includes(current.status)
@@ -462,14 +486,20 @@ function SessionView(p: ViewProps) {
           ? await request<{ pending?: Pending }>('turn/status', { run_id: current.run_id })
           : undefined
         if (cancelled) return
-        const signature = rows.map((t) => t.run_id + t.status).join()
+        const signature = rows.map((t) => t.run_id + t.cursor).join()
         if (signature !== lastState.current) {
           lastState.current = signature
           p.changed()
-          if (needsDecision) p.setChat(true)
-          update((b) => syncCards(b, rows))
+          const ordered = [...rows].reverse()
+          update((b) => syncCards(b, ordered))
         }
-        setBefore(cursor)
+        if (needsDecision && status?.pending && current) {
+          const task = nodesRef.current.find((n) => n.data.run === current.run_id)
+          if (task && approvalShown.current !== status.pending.binding) {
+            approvalShown.current = status.pending.binding
+            setFocus(task.id)
+          }
+        }
         setTurns([...rows].reverse())
         setPending(status?.pending)
         timer = window.setTimeout(refresh, current ? 400 : 4500)
@@ -485,16 +515,17 @@ function SessionView(p: ViewProps) {
       cancelled = true
       clearTimeout(timer)
     }
-  }, [id, version, count])
+  }, [id, version])
   async function perform(method: string, params: object, success?: (run: string) => void) {
     if (sending) return
+    setDialogError('')
     setSending(true)
     p.setInFlight(true)
     try {
       const result = await request<{ run_id: string }>(method, params)
       success?.(result.run_id)
     } catch (err) {
-      report(err)
+      showError(err)
     } finally {
       setVersion((v) => v + 1)
       setSending(false)
@@ -503,49 +534,54 @@ function SessionView(p: ViewProps) {
   }
   function send(text: string, task?: Card) {
     if (busy || !text.trim()) return
-    const refs = board.nodes.filter(
-      (n) =>
-        n.id !== task?.id &&
-        (n.selected || board.edges.some((e) => e.source === n.id && e.target === task?.id)),
-    )
+    const parent = task ? undefined : focused?.data.run ? focused : undefined
+    if (parent && parent.data.status !== 'completed') return
+    const refs = parent
+      ? []
+      : board.nodes.filter(
+          (n) =>
+            n.id !== task?.id &&
+            (n.selected ||
+              n.id === focused?.id ||
+              board.edges.some((e) => e.source === n.id && e.target === task?.id)),
+        )
     const prompt = buildPrompt(text.trim(), refs)
     if (Array.from(prompt).length > 12000) {
-      report('消息和引用超过 12,000 字，请减少引用')
+      showError('消息和引用超过 12,000 字，请减少引用')
       return
     }
-    const bounds = document.querySelector('.react-flow')!.getBoundingClientRect()
-    const point = flow.screenToFlowPosition({ x: bounds.left + 32, y: bounds.top + 60 })
-    const position = refs.length
-      ? { x: Math.max(...refs.map((n) => n.position.x)) + 325, y: refs[0].position.y }
-      : point
-    const card = task || makeCard('task', text.trim(), position.x, position.y)
-    if (!task)
-      while (
-        board.nodes.some(
-          (n) =>
-            Math.abs(n.position.x - card.position.x) < 260 &&
-            Math.abs(n.position.y - card.position.y) < 175,
-        )
-      )
-        card.position.y += 200
-    void perform('turn/start', { session_id: id, prompt }, (run) => {
-      update((b) => {
-        const nodes = task ? b.nodes : [...b.nodes, card]
-        const links = refs.filter((n) => !b.edges.some((e) => e.source === n.id && e.target === card.id))
-        return {
-          ...b,
-          draft: task ? b.draft : '',
-          nodes: nodes.map((n) =>
-            n.id === card.id
-              ? { ...n, selected: false, data: { ...n.data, run, status: 'queued' } }
-              : { ...n, selected: false },
-          ),
-          edges: [...b.edges, ...links.map((n) => connect(n.id, card.id))],
-        }
-      })
-      focusChat()
-      setTimeout(() => flow.fitView({ padding: 0.12, maxZoom: 1, duration: 200 }), 120)
-    })
+    const { x, y } = nextPosition(board.nodes, parent || refs.at(-1))
+    const card = task || makeCard('chat', text.trim(), x, y)
+    void perform(
+      'turn/start',
+      { session_id: id, parent_run_id: parent?.data.run || '', prompt },
+      (run) => {
+        update((b) => {
+          const nodes = task ? b.nodes : [...b.nodes, card]
+          const links = (parent ? [parent] : refs).filter(
+            (n) => !b.edges.some((e) => e.source === n.id && e.target === card.id),
+          )
+          return {
+            ...b,
+            draft: task || focused ? b.draft : '',
+            nodes: nodes.map((n) => {
+              if (n.id === card.id)
+                return {
+                  ...n,
+                  selected: false,
+                  data: { ...n.data, kind: 'chat' as const, text: text.trim(), run, status: 'queued' },
+                }
+              if (n.id === focused?.id) return { ...n, selected: false, data: { ...n.data, draft: '' } }
+              return { ...n, selected: false }
+            }),
+            edges: [...b.edges, ...links.map((n) => connect(n.id, card.id))],
+          }
+        })
+        if (focus || !task) setFocus(card.id)
+        if (!task)
+          void flow.setCenter(x + 160, y + 110, { zoom: Math.min(1, flow.getZoom()), duration: 200 })
+      },
+    )
   }
   const resume = (run_id: string) => void perform('turn/continue', { run_id })
   const interrupt = (run_id: string) => void perform('turn/interrupt', { run_id })
@@ -553,7 +589,7 @@ function SessionView(p: ViewProps) {
     function key(e: KeyboardEvent) {
       if (
         e.key === 'Escape' &&
-        !document.querySelector('[role=dialog]') &&
+        !document.querySelector('dialog[open], [role=dialog]') &&
         running &&
         running.status !== 'uncertain'
       )
@@ -578,61 +614,105 @@ function SessionView(p: ViewProps) {
       <main>
         <Canvas
           board={board}
-          actions={{ update, send, busy, files: p.files, focusChat, resume, interrupt }}
+          actions={{
+            update,
+            send,
+            busy,
+            files: p.files,
+            focusChat,
+            open,
+            modal: !!focus,
+            resume,
+            interrupt,
+          }}
         />
         {!!turns.length && (
           <div className="tokens">
             {turns.reduce((total, t) => total + t.tokens, 0).toLocaleString()} tokens
-            {running && <button onClick={focusChat}>{statuses[running.status]}</button>}
+            {running && (
+              <button
+                onClick={() =>
+                  setFocus(board.nodes.find((n) => n.data.run === running.run_id)?.id || running.run_id)
+                }
+              >
+                {statuses[running.status]}
+              </button>
+            )}
           </div>
         )}
       </main>
-      {p.chat && (
-        <Chat
-          {...{ input, turns, pending, selection, send, resume, interrupt, decide, busy }}
-          draft={board.draft}
-          setDraft={(draft) => update((b) => ({ ...b, draft }))}
-          close={() => p.setChat(false)}
-          pin={(text) => place('chat', text)}
-          more={!!before}
-          loadMore={() => setCount((c) => c + 1)}
-          model={p.model}
-          detach={(key) =>
+      {focus && (
+        <Focus
+          key={focus}
+          card={focused}
+          title={focused?.data.text.slice(0, 72) || '新对话'}
+          request={request}
+          close={() => setFocus(null)}
+          edit={(value) =>
             update((b) => ({
               ...b,
-              nodes: b.nodes.map((n) => (n.id === key ? { ...n, selected: false } : n)),
+              nodes: b.nodes.map((n) =>
+                n.id === focus ? { ...n, data: { ...n.data, text: value } } : n,
+              ),
             }))
           }
-        />
+        >
+          {focused?.data.kind === 'chat' && !focused.data.run && (
+            <div className="pinned">
+              <RichText text={focused.data.text} />
+            </div>
+          )}
+          {dialogError && (
+            <div className="dialogError" role="alert">
+              {dialogError}
+            </div>
+          )}
+          <Chat
+            {...{ input, selection, resume, interrupt, decide, busy }}
+            turns={path}
+            pending={running && running.run_id === focused?.data.run ? pending : undefined}
+            blocked={!!focused?.data.run && focused.data.status !== 'completed'}
+            send={(text) => send(text, focused?.data.kind === 'task' ? focused : undefined)}
+            draft={
+              focused
+                ? focused.data.kind === 'task'
+                  ? focused.data.text
+                  : focused.data.draft || ''
+                : board.draft
+            }
+            setDraft={(value) =>
+              update((b) =>
+                focused
+                  ? {
+                      ...b,
+                      nodes: b.nodes.map((n) =>
+                        n.id === focus
+                          ? {
+                              ...n,
+                              data: { ...n.data, [n.data.kind === 'task' ? 'text' : 'draft']: value },
+                            }
+                          : n,
+                      ),
+                    }
+                  : { ...b, draft: value },
+              )
+            }
+            pin={(text) => {
+              place('chat', text)
+              setFocus(null)
+            }}
+            model={p.model}
+            detach={(key) =>
+              update((b) => ({
+                ...b,
+                nodes: b.nodes.map((n) => (n.id === key ? { ...n, selected: false } : n)),
+              }))
+            }
+          />
+        </Focus>
       )}
     </>
   )
-}
-
-function syncCards(board: Board, turns: Turn[]): Board {
-  const nodes = [...board.nodes]
-  const edges = [...board.edges]
-  for (const [i, node] of board.nodes.entries()) {
-    if (node.data.kind !== 'task' || !node.data.run) continue
-    const turn = turns.find((t) => t.run_id === node.data.run)
-    if (!turn) continue
-    nodes[i] = { ...node, data: { ...node.data, status: turn.status } }
-    if (turn.status !== 'completed' || node.data.status === 'completed') continue
-    const answer = turn.messages.at(-1)?.text
-    if (!answer) continue
-    const result = makeCard('result', answer, node.position.x + 335, node.position.y, turn.run_id)
-    while (
-      nodes.some(
-        (n) =>
-          Math.abs(n.position.x - result.position.x) < 275 &&
-          Math.abs(n.position.y - result.position.y) < 190,
-      )
-    )
-      result.position.y += 220
-    nodes.push(result)
-    edges.push(connect(node.id, result.id))
-  }
-  return { ...board, nodes, edges }
 }
 
 createRoot(document.getElementById('root')!).render(<App />)

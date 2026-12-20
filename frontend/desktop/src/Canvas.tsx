@@ -25,7 +25,7 @@ import {
   MessageSquare,
   SquareCheckBig,
   Play,
-  X,
+  Expand,
   Trash2,
   Paperclip,
   CornerDownRight,
@@ -33,7 +33,7 @@ import {
   FileOutput,
 } from 'lucide-react'
 import Markdown from 'react-markdown'
-import { label, kinds, makeCard, statuses } from './types'
+import { active, label, kinds, makeCard, statuses } from './types'
 import type { Board, Card, Kind } from './types'
 
 export type Actions = {
@@ -41,6 +41,8 @@ export type Actions = {
   send: (text: string, task?: Card) => void
   files: () => void
   focusChat: () => void
+  open: (id: string) => void
+  modal: boolean
   busy: boolean
   resume: (run: string) => void
   interrupt: (run: string) => void
@@ -67,7 +69,7 @@ export function RichText({ text }: { text: string }) {
 }
 
 function Material({ id, data, selected }: NodeProps<Card>) {
-  const { update, send, focusChat, busy, resume, interrupt } = useContext(ActionsContext)
+  const { update, send, focusChat, busy, resume, interrupt, open } = useContext(ActionsContext)
   const { getNode } = useReactFlow<Card>()
   const { kind, text, run, status } = data
   const Icon = symbols[kind]
@@ -83,7 +85,15 @@ function Material({ id, data, selected }: NodeProps<Card>) {
     focusChat()
   }
   return (
-    <article className={'material ' + kind + (selected ? ' chosen' : '')}>
+    <article
+      className={'material ' + (kind === 'chat' ? 'conversation' : kind) + (selected ? ' chosen' : '')}
+      onDoubleClick={(e) => {
+        if (!(e.target as HTMLElement).closest('button,.react-flow__handle')) {
+          e.stopPropagation()
+          open(id)
+        }
+      }}
+    >
       <Handle type="target" position={Position.Left} />
       <header>
         <Icon size={16} />
@@ -91,6 +101,9 @@ function Material({ id, data, selected }: NodeProps<Card>) {
         {status && <span className="runState">{statuses[status]}</span>}
         <button className="nodrag" title="引用到对话" onClick={attach}>
           <Paperclip />
+        </button>
+        <button className="nodrag" title="打开" onClick={() => open(id)}>
+          <Expand />
         </button>
       </header>
       {editable ? (
@@ -107,8 +120,14 @@ function Material({ id, data, selected }: NodeProps<Card>) {
           <small>{text}</small>
         </div>
       ) : (
-        <div className="cardBody nodrag nowheel">
-          <RichText text={text} />
+        <div className="cardBody">
+          <strong>{text}</strong>
+          {data.answer && <p>{data.answer.replace(/\*\*|`|^#{1,6} /gm, '')}</p>}
+          {!!data.calls && (
+            <button className="nodrag" onClick={() => open(id)}>
+              工具调用 · {data.calls}
+            </button>
+          )}
         </div>
       )}
       {kind === 'task' && !run && (
@@ -166,17 +185,41 @@ export function Canvas({ board, actions }: { board: Board; actions: Actions }) {
       }
     })
   }
-  function remove() {
-    const ids = new Set(board.nodes.filter((n) => n.selected).map((n) => n.id))
-    update((b) => ({
+  function removeCards(b: Board, removed: Card[], nodes: Card[]) {
+    const ids = new Set(removed.map((n) => n.id))
+    const hiddenRuns = [
+      ...(b.hiddenRuns || []),
+      ...removed.flatMap((n) => (n.data.run ? [n.data.run] : [])),
+    ]
+    return {
       ...b,
-      nodes: b.nodes.filter((n) => !ids.has(n.id)),
-      edges: b.edges.filter((e) => !e.selected && !ids.has(e.source) && !ids.has(e.target)),
-    }))
+      nodes,
+      hiddenRuns,
+      edges: b.edges.filter((e) => !ids.has(e.source) && !ids.has(e.target)),
+    }
+  }
+  function remove() {
+    const ids = new Set(
+      board.nodes.filter((n) => n.selected && !active(n.data.status || '')).map((n) => n.id),
+    )
+    update((b) =>
+      removeCards(
+        { ...b, edges: b.edges.filter((e) => !e.selected) },
+        b.nodes.filter((n) => ids.has(n.id)),
+        b.nodes.filter((n) => !ids.has(n.id)),
+      ),
+    )
   }
   return (
     <ActionsContext.Provider value={actions}>
       <ReactFlow<Card>
+        onBeforeDelete={async ({ nodes, edges }) => {
+          const locked = nodes.filter((n) => active(n.data.status || ''))
+          return {
+            nodes: nodes.filter((n) => !locked.includes(n)),
+            edges: edges.filter((e) => !locked.some((n) => n.id === e.source || n.id === e.target)),
+          }
+        }}
         nodes={board.nodes}
         edges={board.edges}
         nodeTypes={nodeTypes}
@@ -184,7 +227,13 @@ export function Canvas({ board, actions }: { board: Board; actions: Actions }) {
         minZoom={0.22}
         maxZoom={2.5}
         proOptions={{ hideAttribution: true }}
-        onNodesChange={(changes) => update((b) => ({ ...b, nodes: applyNodeChanges(changes, b.nodes) }))}
+        onNodesChange={(changes) =>
+          update((b) => {
+            const nodes = applyNodeChanges(changes, b.nodes)
+            const removed = b.nodes.filter((n) => !nodes.some((next) => next.id === n.id))
+            return removed.length ? removeCards(b, removed, nodes) : { ...b, nodes }
+          })
+        }
         onEdgesChange={(changes) => update((b) => ({ ...b, edges: applyEdgeChanges(changes, b.edges) }))}
         onConnect={(connection) => update((b) => ({ ...b, edges: addEdge(connection, b.edges) }))}
         onMoveEnd={(_, viewport) => update((b) => ({ ...b, viewport }))}
@@ -201,7 +250,8 @@ export function Canvas({ board, actions }: { board: Board; actions: Actions }) {
         selectionMode={SelectionMode.Partial}
         selectionOnDrag={!pan}
         panOnDrag={pan || [1, 2]}
-        deleteKeyCode={['Delete', 'Backspace']}
+        zoomOnDoubleClick={false}
+        deleteKeyCode={actions.modal ? null : ['Delete', 'Backspace']}
       >
         <Background variant={BackgroundVariant.Dots} color="#c9cbd4" gap={20} size={1.25} />
         {!board.nodes.length && (
@@ -228,6 +278,9 @@ export function Canvas({ board, actions }: { board: Board; actions: Actions }) {
             <Hand />
           </button>
           <i />
+          <button title="新对话" onClick={actions.focusChat}>
+            <MessageSquare />
+          </button>
           <button title="新建笔记" onClick={() => create('note')}>
             <StickyNote />
           </button>

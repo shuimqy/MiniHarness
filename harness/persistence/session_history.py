@@ -39,19 +39,26 @@ class SessionHistory:
                 yield start, stream.tell(), record
                 start = stream.tell()
 
-    def answer(self, row):
-        """只读指定任务的一行 JSONL，防止取到同一会话后续轮次的答案。"""
-        records = self.records(row["session_id"], row["completed_end"], row["completed_start"])
+    def turn_record(self, session_id, row):
+        """用字节范围定位并校验单轮归档。"""
+        records = self.records(session_id, row["completed_end"], row["completed_start"])
         try:
             entry = next(records, None)
             if entry is None or entry[1] != row["completed_end"] or entry[2]["run_id"] != row["id"]:
                 raise ValueError("任务与归档位置不匹配。")
-            last = entry[2]["messages"][-1]
-            if last.get("role") != "assistant":
-                raise ValueError("已归档任务缺少最终答复。")
-            return last["text"]
+            return entry[2]
         finally:
             records.close()
+
+    def read_turn(self, session_id, row):
+        return [decode_message(item) for item in self.turn_record(session_id, row)["messages"]]
+
+    def answer(self, row):
+        """只读指定任务的一行 JSONL，防止取到同一会话后续轮次的答案。"""
+        last = self.turn_record(row["session_id"], row)["messages"][-1]
+        if last.get("role") != "assistant":
+            raise ValueError("已归档任务缺少最终答复。")
+        return last["text"]
 
     def read(self, session_id, end):
         """只读取 SQLite 已提交的字节范围，忽略进程退出时遗留的文件尾部。"""

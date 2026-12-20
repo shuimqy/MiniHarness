@@ -1,5 +1,6 @@
 [project]
 name = "mini-harness"
+description = "Local Python agent runtime with a branching desktop canvas, tool approvals, checkpoint recovery and a CLI."
 version = "0.1.0"
 requires-python = ">=3.11"
 dependencies = ["openai>=1.60,<3", "pydantic>=2.10,<3"]

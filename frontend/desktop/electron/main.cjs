@@ -6,6 +6,7 @@ const { launch } = require('./server.cjs')
 
 const methods = new Set([
   'workspace/list',
+  'workspace/preview',
   'session/list',
   'session/turns',
   'turn/start',
@@ -47,7 +48,11 @@ ipcMain.handle('workspace', async (_, choose) => {
     } else {
       // 旧版会自动保存仓库路径，只有新版通过文件夹选择器确认的目录才可自动打开。
       root = workspace?.root || read(settings)?.selectedFolder
-      if (!root || !path.isAbsolute(root) || !fs.statSync(root, { throwIfNoEntry: false })?.isDirectory()) {
+      if (
+        !root ||
+        !path.isAbsolute(root) ||
+        !fs.statSync(root, { throwIfNoEntry: false })?.isDirectory()
+      ) {
         return null
       }
     }
@@ -55,6 +60,17 @@ ipcMain.handle('workspace', async (_, choose) => {
     const hash = createHash('sha256').update(root).digest('hex')
     const file = path.join(app.getPath('userData'), hash + '.json')
     const saved = read(file)
+    // 首次合并旧任务与结果卡片前，留存原始布局。
+    const backup = file + '.before-branches'
+    if (
+      saved &&
+      !fs.existsSync(backup) &&
+      Object.values(saved.boards).some((board) =>
+        board.nodes.some((node) => node.data.kind === 'result'),
+      )
+    ) {
+      fs.copyFileSync(file, backup, fs.constants.COPYFILE_EXCL)
+    }
     if (workspace?.root !== root || !workspace.server.alive()) {
       const server = await launch(root)
       const previous = workspace

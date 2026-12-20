@@ -7,7 +7,6 @@ import {
   CircleAlert,
   FileText,
   LoaderCircle,
-  MessageSquare,
   Paperclip,
   Pin,
   Play,
@@ -28,8 +27,7 @@ type Props = {
   busy: boolean
   model: string
   input: RefObject<HTMLTextAreaElement | null>
-  more: boolean
-  loadMore: () => void
+  blocked: boolean
   setDraft: (s: string) => void
   send: (s: string) => void
   resume: (id: string) => void
@@ -37,7 +35,6 @@ type Props = {
   decide: (turn: Turn, yes: boolean) => void
   detach: (id: string) => void
   pin: (text: string) => void
-  close: () => void
 }
 function Tools({ message, messages }: { message: Message; messages: Message[] }) {
   return message.calls?.map((call) => {
@@ -103,7 +100,10 @@ export function Chat(p: Props) {
   const follow = useRef(true)
   useEffect(() => {
     const box = log.current
-    if (box && (follow.current || p.pending)) box.scrollTop = box.scrollHeight
+    if (box && (follow.current || p.pending)) {
+      const last = box.lastElementChild as HTMLElement | null
+      box.scrollTop = last ? last.offsetTop - 24 : 0
+    }
   }, [
     latest?.run_id,
     latest?.status,
@@ -113,13 +113,6 @@ export function Chat(p: Props) {
   ])
   return (
     <aside className="chat">
-      <div className="heading">
-        <MessageSquare />
-        对话
-        <button title="关闭对话" onClick={p.close}>
-          <X />
-        </button>
-      </div>
       <div
         className="log"
         ref={log}
@@ -128,27 +121,6 @@ export function Chat(p: Props) {
           follow.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80
         }}
       >
-        {p.more && (
-          <button className="earlier" onClick={p.loadMore}>
-            更早的消息
-          </button>
-        )}
-        {!p.turns.length && (
-          <div className="suggestions">
-            {['查看项目结构', '总结 README.md', '查找待办事项'].map((title) => (
-              <button
-                key={title}
-                onClick={() => {
-                  p.setDraft(title)
-                  p.input.current?.focus()
-                }}
-              >
-                {title}
-                <ChevronRight />
-              </button>
-            ))}
-          </div>
-        )}
         {p.turns.map((turn) => (
           <section key={turn.run_id} className="turn">
             {turn.messages.map(
@@ -196,54 +168,56 @@ export function Chat(p: Props) {
         ))}
       </div>
       {current && p.pending && <Approval turn={current} pending={p.pending} onDecision={p.decide} />}
-      <div className="composer">
-        {!!p.selection.length && (
-          <div className="refs">
-            {p.selection.map(({ id, data }) => (
-              <button key={id} title="取消引用" onClick={() => p.detach(id)}>
-                {data.kind === 'file' ? <FileText /> : <Paperclip />}
-                <span>{label(data.text) || kinds[data.kind]}</span>
-                <X />
-              </button>
-            ))}
-          </div>
-        )}
-        <textarea
-          ref={p.input}
-          placeholder="输入消息…"
-          value={p.draft}
-          onChange={(e) => p.setDraft(e.target.value)}
-          onKeyDown={(e) => {
-            if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
-              e.preventDefault()
-              if (!p.busy && p.draft.trim()) {
-                follow.current = true
-                p.send(p.draft)
-              }
-            }
-          }}
-        />
-        <footer>
-          <span>{p.model}</span>
-          {current && current.status !== 'uncertain' ? (
-            <button className="primary" title="中断任务" onClick={() => p.interrupt(current.run_id)}>
-              <Square fill="currentColor" />
-            </button>
-          ) : (
-            <button
-              className="primary"
-              title="发送"
-              disabled={!p.draft.trim() || p.busy}
-              onClick={() => {
-                follow.current = true
-                p.send(p.draft)
-              }}
-            >
-              <ArrowUp />
-            </button>
+      {(!p.blocked || current) && (
+        <div className="composer">
+          {!!p.selection.length && (
+            <div className="refs">
+              {p.selection.map(({ id, data }) => (
+                <button key={id} title="取消引用" onClick={() => p.detach(id)}>
+                  {data.kind === 'file' ? <FileText /> : <Paperclip />}
+                  <span>{label(data.text) || kinds[data.kind]}</span>
+                  <X />
+                </button>
+              ))}
+            </div>
           )}
-        </footer>
-      </div>
+          <textarea
+            ref={p.input}
+            placeholder={p.turns.length ? '继续提问…' : '输入任务…'}
+            value={p.draft}
+            onChange={(e) => p.setDraft(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+                e.preventDefault()
+                if (!p.busy && p.draft.trim()) {
+                  follow.current = true
+                  p.send(p.draft)
+                }
+              }
+            }}
+          />
+          <footer>
+            <span>{p.model}</span>
+            {current && current.status !== 'uncertain' ? (
+              <button className="primary" title="中断任务" onClick={() => p.interrupt(current.run_id)}>
+                <Square fill="currentColor" />
+              </button>
+            ) : (
+              <button
+                className="primary"
+                title="发送"
+                disabled={!p.draft.trim() || p.busy}
+                onClick={() => {
+                  follow.current = true
+                  p.send(p.draft)
+                }}
+              >
+                <ArrowUp />
+              </button>
+            )}
+          </footer>
+        </div>
+      )}
     </aside>
   )
 }

@@ -8,6 +8,8 @@ class RequestParams(BaseModel):
 
 
 class StartTurn(RequestParams):
+    # 未指定时沿用普通会话，空字符串表示画布上的独立根节点。
+    parent_run_id: str | None = Field(default=None, max_length=128)
     prompt: str = Field(min_length=1, max_length=12000)
     session_id: str | None = Field(default=None, min_length=1, max_length=128)
     model: str | None = Field(default=None, min_length=1, max_length=128)

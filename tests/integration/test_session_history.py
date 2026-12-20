@@ -18,6 +18,37 @@ from service.protocol import RequestError
 
 
 class SessionHistoryTests(unittest.TestCase):
+    def test_canvas_branches_keep_ancestors_during_execution_and_resume(self):
+        with tempfile.TemporaryDirectory() as root:
+            store = Store(Path(root) / "runs.db", workspace=root)
+            app = AppServer(store)
+
+            def start(prompt, parent):
+                return app.request("turn/start", {"session_id": "board", "prompt": prompt,
+                                                  "parent_run_id": parent})["run_id"]
+
+            def finish(run, expected):
+                self.assertEqual(store.claim(), run)
+                row, state = store.execution_state(run)
+                self.assertEqual([m.text for m in state.messages if m.role == "user"], expected)
+                state.answer = "答复" + expected[-1]
+                state.messages.append(Message("assistant", state.answer))
+                store.save(row, state, "completed", "completed")
+
+            first = start("总结", "")
+            finish(first, ["总结"])
+            left = start("算法", first)
+            finish(left, ["总结", "算法"])
+            right = start("实验", first)
+            store.interrupt(right)
+            finish(start("代码", left), ["总结", "算法", "代码"])
+            app.request("turn/continue", {"run_id": right})
+            finish(right, ["总结", "实验"])
+            finish(start("复现", right), ["总结", "实验", "复现"])
+            finish(start("独立任务", ""), ["独立任务"])
+            with self.assertRaises(RequestError):
+                app.request("turn/start", {"session_id": "another", "prompt": "跨画布", "parent_run_id": first})
+
     def test_desktop_resume_and_turn_pages(self):
         with tempfile.TemporaryDirectory() as root:
             db = Path(root) / "runs.db"
