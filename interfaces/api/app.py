@@ -12,6 +12,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 
+from harness.context.config import DEFAULT_TASK_TOKENS
 from harness.persistence.errors import Conflict, QuotaExceeded
 from harness.persistence.store import TERMINAL
 from service.config import store_from_env, user_memory
@@ -23,7 +24,7 @@ class Submit(BaseModel):
     model_config = ConfigDict(extra="forbid")
     prompt: str = Field(min_length=1, max_length=12000)
     max_steps: int = Field(8, ge=1, le=32)
-    max_tokens: int = Field(32768, ge=256, le=131072)
+    max_tokens: int = Field(DEFAULT_TASK_TOKENS, ge=256, le=DEFAULT_TASK_TOKENS)
     timeout: int = Field(120, ge=1, le=1800)
 
 

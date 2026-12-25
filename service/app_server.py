@@ -8,6 +8,7 @@ from pathlib import Path
 
 from pydantic import ValidationError
 
+from harness.context.config import ContextConfig
 from harness.context.messages import with_user_memory
 from harness.persistence.errors import Conflict, QuotaExceeded
 from harness.persistence.store import TERMINAL, Store
@@ -115,8 +116,12 @@ class AppServer:
     def start_turn(self, params: StartTurn) -> dict:
         """每轮加载共享的用户记忆，再由 Store 读取本会话已完成的对话历史。"""
         document = self._read_memory() if self._read_memory else ""
-        prompt = with_user_memory(SYSTEM_PROMPT, document, params.max_tokens)
-        return {"run_id": self._store.submit(**params.model_dump(), system_prompt=prompt)}
+        try:
+            context = ContextConfig.from_env()
+        except ValueError as exc:
+            raise RequestError("invalid_context", f"上下文配置无效：{exc}") from exc
+        prompt = with_user_memory(SYSTEM_PROMPT, document, context.context_window)
+        return {"run_id": self._store.submit(**params.model_dump(), system_prompt=prompt, context=context)}
 
     def _status(self, params: RunRef) -> dict:
         snapshot = self._store.public(params.run_id)
@@ -134,8 +139,7 @@ class AppServer:
         if session_id is None or not list_tasks():
             return registry
         resume_task = partial(self._store.continue_run, row["id"])
-        return ToolRegistry([*registry.tools, ListInterruptedTasks(list_tasks), ResumeTask(resume_task)],
-                            mode=registry.mode)
+        return registry.extended(ListInterruptedTasks(list_tasks), ResumeTask(resume_task))
 
     def _approve(self, params: Decision) -> dict:
         self._store.decision(params.run_id, params.binding, params.allow)

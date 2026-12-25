@@ -10,6 +10,7 @@ from tempfile import NamedTemporaryFile
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from harness.core.protocols import ToolRejected
 from harness.security.approval import ApprovalExpired
 from harness.security.workspace import check_file_content, readable_file
 
@@ -21,7 +22,7 @@ class EditArguments(BaseModel):
     new_text: str = Field(description="替换后的文本，空字符串表示删除这段文字")
 
 
-class EditRejected(ValueError):
+class EditRejected(ToolRejected):
     """文件尚未被本次调用修改，可以将原因直接返回给模型。"""
 
 

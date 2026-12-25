@@ -13,8 +13,9 @@ from contextlib import contextmanager
 from dataclasses import asdict, replace
 from pathlib import Path
 
+from harness.context.compaction import Summary
 from harness.context.messages import system_prefix
-from harness.core.protocols import Message, ToolResult
+from harness.core.protocols import Message, ToolResult, decode_message
 from harness.observability.events import event_details
 from harness.recovery import checkpoint
 from harness.persistence.errors import Conflict, QuotaExceeded
@@ -160,9 +161,10 @@ class Store:
         db.execute("INSERT OR REPLACE INTO session_history(session_id,end_offset) VALUES(?,?)", (session_id, end))
         return end
 
-    def _branch_history(self, session_id, parent):
+    def _branch_context(self, session_id, parent):
         """沿父任务回溯已提交的轮次。旧线性会话只读到所选轮次结束处。"""
         history = []
+        summary = None
         segments = []
         with self.connection() as db:
             while parent:
@@ -173,13 +175,16 @@ class Store:
                 if not row or row["completed_end"] is None:
                     raise Conflict("只能从当前画布已完成的对话继续。")
                 if row["parent_run_id"] is None:
-                    history = self.history.read(session_id, row["completed_end"])
+                    history, summary = self.history.read_context(session_id, row["completed_end"])
                     break
                 segments.append(row)
                 parent = row["parent_run_id"]
         for row in reversed(segments):
-            history.extend(self.history.read_turn(session_id, row))
-        return history
+            record = self.history.turn_record(session_id, row)
+            history.extend(decode_message(item) for item in record["messages"])
+            if "compaction" in record:
+                summary = Summary(**record["compaction"])
+        return history, summary
 
     def submit(self, prompt, *, session_id=None, model=None, parent_run_id=None, **limits):
         """按步数、时间和 Token 限制创建待执行任务，返回任务 ID。"""
@@ -189,7 +194,7 @@ class Store:
             if db.execute("SELECT count(*) FROM runs WHERE status IN ('queued','running','approval','uncertain')").fetchone()[0] >= 64:
                 raise QuotaExceeded("活跃任务已达到上限。")
             end = None
-            history = ()
+            history, summary = (), None
             if parent_run_id is not None and not session_id:
                 raise Conflict("画布对话需要会话 ID。")
             if session_id is not None:
@@ -210,9 +215,9 @@ class Store:
                     ).fetchone()
                     if latest and latest["parent_run_id"] is not None:
                         parent_run_id = latest["id"]
-                history = (self.history.read(session_id, end) if parent_run_id is None
-                           else self._branch_history(session_id, parent_run_id))
-            state = State.start(prompt, history, **limits)
+                history, summary = (self.history.read_context(session_id, end) if parent_run_id is None
+                                    else self._branch_context(session_id, parent_run_id))
+            state = State.start(prompt, history, summary=summary, **limits)
             db.execute(
                 """INSERT INTO runs(id,status,version,checkpoint,deadline,session_id,model,history_end,workspace,parent_run_id)
                    VALUES(?,'queued',0,?,?,?,?,?,?,?)""",
@@ -323,7 +328,7 @@ class Store:
             state.messages = self.history.read(row["session_id"], row["completed_end"])
         elif row["history_end"]:
             history = (self.history.read(row["session_id"], row["history_end"])
-                       if row["parent_run_id"] is None else self._branch_history(row["session_id"], row["parent_run_id"]))
+                       if row["parent_run_id"] is None else self._branch_context(row["session_id"], row["parent_run_id"])[0])
             prefix = state.history_size
             previous = history[system_prefix(history):]
             state.messages[prefix:prefix] = previous
@@ -524,9 +529,9 @@ class Store:
             if not checkpoint.can_continue(state):
                 raise Conflict("原任务的执行预算已耗尽。")
             end = self._history_end(db, session)
-            history = (self.history.read(session, end) if row["parent_run_id"] is None
-                       else state.messages[:state.history_size])
-            checkpoint.restore_checkpoint(state, history)
+            history, summary = (self.history.read_context(session, end) if row["parent_run_id"] is None
+                                else (state.messages[:state.history_size], None))
+            checkpoint.restore_checkpoint(state, history, summary)
             self.update(db, {**row, "history_end": end}, state, "queued", "resumed")
 
     def continue_run(self, current_id, target_id):
@@ -547,7 +552,7 @@ class Store:
                 raise Conflict("当前任务没有待处理的恢复调用。")
             history = (dispatch.messages[:dispatch.history_size] if target["parent_run_id"] is None
                        else state.messages[:state.history_size])
-            checkpoint.restore_checkpoint(state, history)
+            checkpoint.restore_checkpoint(state, history, dispatch.summary)
             dispatch.finish_call(ToolResult(dispatch.pending[0].id, "原任务已重新入队。", True))
             # 两条状态与事件一同提交，并阻止原执行线程写回旧检查点。
             self.update(db, current, dispatch, "redirected", "redirected")

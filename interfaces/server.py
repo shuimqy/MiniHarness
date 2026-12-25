@@ -13,7 +13,7 @@ from harness.runtime.worker import run_queue, worker_lock
 from harness.security.policy import PermissionMode
 from interfaces.local import TOKEN_ENV, LocalServer
 from service.app_server import AppServer
-from service.config import store_from_env, tools_for, user_memory
+from service.config import recover_sandbox, store_from_env, tools_for, user_memory
 
 
 def _watch_parent(server):
@@ -46,6 +46,9 @@ def main():
     with worker_lock(store.path), OpenAI(
         api_key=key, base_url="https://api.deepseek.com", max_retries=0,
     ) as client, LocalServer(app, token, args.port) as server:
+        warning = recover_sandbox()
+        if warning:
+            print(warning, file=sys.stderr)
         store.recover(registry)
         stop = Event()
 

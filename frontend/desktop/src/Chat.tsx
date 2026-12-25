@@ -69,6 +69,9 @@ function Approval({
         <ShieldCheck />
         {review ? '核对执行结果' : '请求授权'} · {pending.tool}
       </strong>
+      {pending.tool === 'shell' && !review && (
+        <span>Windows 沙箱 · 为列出的真实文件临时添加只读权限，输出将发送给模型。</span>
+      )}
       {pending.preview ? (
         <>
           <b>{pending.preview.path}</b>

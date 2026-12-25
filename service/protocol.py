@@ -1,5 +1,6 @@
 """App Server ????????????????"""
 
+from harness.context.config import DEFAULT_TASK_TOKENS
 from pydantic import BaseModel, ConfigDict, Field
 
 
@@ -14,7 +15,7 @@ class StartTurn(RequestParams):
     session_id: str | None = Field(default=None, min_length=1, max_length=128)
     model: str | None = Field(default=None, min_length=1, max_length=128)
     max_steps: int = Field(default=8, ge=1)
-    max_tokens: int = Field(default=32768, ge=1)
+    max_tokens: int = Field(default=DEFAULT_TASK_TOKENS, ge=1)
     timeout: int = Field(default=120, ge=1)
 
 

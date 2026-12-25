@@ -88,8 +88,12 @@ flowchart LR
     CLI[终端 CLI] -->|JSON Lines| Server
     Server --> Worker[Worker 线程]
     Worker --> Engine[执行状态机]
-    Engine --> Model[模型适配器]
-    Engine --> Tools[工具注册与权限检查]
+    Engine --> Context[上下文管理]
+    Context -->|推理或摘要请求| Model[模型适配器]
+    Engine --> Tools[工具注册表]
+    Tools --> Executor[工具执行器]
+    Tools --> Policy[权限策略]
+    Executor --> Policy
     Worker --> Store[任务存储]
     Server --> Store
     Store --> DB[(SQLite)]
@@ -103,8 +107,9 @@ App Server 在本机回环地址接收请求。Worker 从 SQLite 领取任务，
 | [frontend/desktop](frontend/desktop/) | React 画布、聚焦对话、工作区切换和布局保存 |
 | [interfaces](interfaces/) · [service](service/) | CLI、JSON Lines 传输、参数校验与任务接口 |
 | [runtime](harness/runtime/) | 领取任务、调度模型与工具、控制步数、时间和 Token 预算 |
-| [context](harness/context/) | 保留系统指令和本轮消息，按剩余预算选择最近的完整历史轮次，校验工具调用与结果配对 |
-| [tools](harness/tools/) · [security](harness/security/) | 工具注册与分发、工作区边界、单次审批和文件版本校验 |
+| [context](harness/context/) | 每次推理前估算窗口用量，增量更新历史摘要，保留当前目标和完整的近期工具调用组 |
+| [tools](harness/tools/) | 注册表查找工具并校验参数，执行器生成预览、复核权限并调用工具 |
+| [security](harness/security/) | 决定放行、询问或拒绝，绑定单次审批，检查工作区访问边界 |
 | [persistence](harness/persistence/) · [recovery](harness/recovery/) | 跟踪父任务、保存检查点、归档历史、处理重启与不确定状态 |
 | [memory](harness/memory/) · [observability](harness/observability/) | 管理用户长期记忆，记录任务事件和工具调用标识 |
 
@@ -113,8 +118,9 @@ App Server 在本机回环地址接收请求。Worker 从 SQLite 领取任务，
 | 数据 | 默认位置 |
 | --- | --- |
 | 任务、父子关系、检查点、预算与事件 | 工作区 `.miniharness/runs.sqlite3` |
-| 已完成的会话消息、工具调用与结果 | 工作区 `.miniharness/runs.sqlite3.sessions/` |
+| 已完成的会话消息、工具调用与结果、增量摘要 | 工作区 `.miniharness/runs.sqlite3.sessions/` |
 | 画布布局、连线、视角、草稿和上次选择的工作区 | Electron 用户数据目录，Windows 下通常为 `%APPDATA%\miniharness-desktop\` |
+| Windows 沙箱身份和临时授权记录 | `~/.miniharness/sandbox/ledger.sqlite3` |
 | 共享的用户长期记忆 | `~/.miniharness/MEMORY.md` |
 
 同一工作区可以有多个会话。`session_id` 标识会话，`run_id` 标识一次任务。桌面端的一张画布可以包含多条分支，`parent_run_id` 将每次追问指向选中的父任务。恢复分支时，运行时按父任务链读取对应的归档区间，再接入当前任务的检查点。
@@ -122,6 +128,28 @@ App Server 在本机回环地址接收请求。Worker 从 SQLite 领取任务，
 会话任务完成时，存储层先追加 JSONL 并刷盘，再用 SQLite 事务提交字节游标、完成状态和事件，将 `checkpoint` 置为 `NULL`。未指定会话 ID 的单次任务仍通过 SQLite 检查点保留结果。
 
 备份时请一起保留数据库和同级的 `<数据库文件名>.sessions/` 目录。画布布局按工作区绝对路径与会话 ID 关联，迁移电脑时还需单独保存 Electron 用户数据。
+
+## 上下文管理
+
+每次模型推理前，MiniHarness 估算系统指令、长期记忆、历史摘要、消息和工具定义的总用量。默认超过 **112K** 时，使用当前模型同步总结较早的消息。摘要请求不提供工具。再次压缩时，只合并上次摘要与新覆盖的原文。单轮任务中多次调用工具也会触发检查。
+
+| 服务端环境变量 | 默认 Token 数 | 用途 |
+| --- | ---: | --- |
+| `HARNESS_CONTEXT_WINDOW` | 131072 | 单次请求的窗口上限，需与实际模型匹配 |
+| `HARNESS_RESERVE_TOKENS` | 16384 | 从窗口上限扣除后得到触发阈值 |
+| `HARNESS_KEEP_RECENT_TOKENS` | 16384 | 近期原文的目标保留量 |
+| `HARNESS_MAX_SUMMARY_TOKENS` | 4096 | 每次摘要的输出上限 |
+
+四个值均为正整数。近期保留量与摘要上限之和必须小于触发阈值。新任务读取配置，中断恢复沿用原配置。
+上下文保留系统前缀、当前用户要求和最新一组完整消息。一次助手发出的多个工具调用和全部返回值始终作为一组。
+不可拆分的内容可能占用预留区，超出硬上限时停止并保留原文。摘要作为助手参考消息发送，不会覆盖系统指令。
+
+单任务累计预算默认 **256K**（`--max-tokens 262144`）。摘要和推理都消耗调用次数、时间和 Token。
+预算不足时停止执行，不通过删除原文来降低费用。请求前按字符和消息结构估算，结算优先采用模型报告的用量。
+压缩会增加一次或多次模型调用及等待时间，可在任务事件中查看 `compaction_started` 和 `compaction_completed`。
+
+执行中，SQLite 检查点保存当前摘要与覆盖位置。任务完成后，最新摘要写入该轮 JSONL 的 `compaction` 字段，
+和消息原文共用提交游标。画布分支只使用祖先链上的摘要，恢复时核对原文指纹。未压缩的旧会话可继续使用。
 
 ## 配置与接口
 
@@ -141,7 +169,11 @@ App Server 在本机回环地址接收请求。Worker 从 SQLite 领取任务，
 
 默认模式 `default` 下，`edit_file` 只能对工作区已有 UTF-8 文件作一次精确替换。原文须唯一匹配。CLI 会显示目标路径和实际差异，输入 `y` 只批准这一次修改，直接回车表示拒绝。如果审批时文件内容发生变化，仍能唯一匹配的修改会重新展示差异，否则该次编辑失败。
 
-只读模式 `read-only` 禁止文件修改。权限等级由启动 App Server 的进程决定，同一服务器的客户端共享该等级。两个等级下，列目录可直接执行，读取文件仍需审批。
+只读模式 `read-only` 禁止修改文件、写入或删除长期记忆，也禁止执行未声明操作类型的工具。权限等级由启动 App Server 的进程决定，同一服务器的客户端共享该等级。两个等级下，列目录可直接执行，读取文件仍需审批。
+
+恢复任务时，执行器按当前服务的权限重新检查调用。即使之前已经批准，切换到只读模式后也无法继续写入。文件编辑和记忆等工具在本地 Python 进程中运行。
+
+**Windows Shell（实验性，默认关闭）** 在启动本地服务前设置 `$env:HARNESS_SHELL = "1"`。默认权限下每次执行都要确认命令和文件列表，`read-only` 模式拒绝 Shell。命令在独立 AppContainer 临时目录内运行，临时为指定的真实文件添加只读 ACL，输出会交给模型。服务启动和下一次命令前自动核对残留授权，无法确认文件身份时暂停 Shell。系统已有权限仍可能允许访问其他资源。仅用于受控测试，详见[隔离范围与限制](harness/security/sandbox/README.md)。
 
 ```powershell
 $env:HARNESS_PERMISSION_MODE = "read-only"
@@ -167,7 +199,7 @@ uv run mini-harness
 使用 uv 管理依赖。
 ```
 
-自动载入的正文最多为 8192 个 UTF-8 字节，且不超过本轮 Token 预算数值的四分之一（按字节保守估算）。长文取开头并标注节选；模型可用 `search_memory` 按主题和内容检索完整条目。手写前言也会纳入正文。只读模式允许载入和检索。
+自动载入的正文最多为 8192 个 UTF-8 字节，且不超过上下文窗口数值的四分之一（按字节保守估算）。长文取开头并标注节选；模型可用 `search_memory` 按主题和内容检索完整条目。手写前言也会纳入正文。只读模式允许载入和检索。
 
 旧工作区的本地记忆可按需导入。运行 `uv run mini-harness --import-memory "D:\旧项目"` 会将指定工作区的旧 Markdown 和尚未迁移的 SQLite 条目合并到用户文件，同名主题保留用户文件里的值。普通启动只加载用户目录中的长期记忆。
 

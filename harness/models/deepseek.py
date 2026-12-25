@@ -64,5 +64,7 @@ class DeepSeek:
             raise ValueError(f"模型回复不完整，结束原因是 {choice.finish_reason}。")
         answer = choice.message
         calls = tuple(ToolCall(c.id, c.function.name, c.function.arguments) for c in answer.tool_calls or ())
-        usage = completion.usage.total_tokens if completion.usage else None
-        return ModelResponse(Message("assistant", answer.content or "", calls), total_tokens=usage)
+        usage = completion.usage
+        return ModelResponse(Message("assistant", answer.content or "", calls),
+                             total_tokens=usage.total_tokens if usage else None,
+                             completion_tokens=usage.completion_tokens if usage else None)

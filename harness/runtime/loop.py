@@ -4,6 +4,7 @@ from collections.abc import Callable, Sequence
 
 from pydantic import BaseModel
 
+from harness.context.config import ContextConfig, DEFAULT_TASK_TOKENS
 from harness.core.protocols import Message, Model, Tool, ToolCall, ToolResult
 from harness.runtime.engine import advance
 from harness.runtime.state import State
@@ -20,7 +21,8 @@ def run(
     system_prompt: str | None = None,
     on_tool_start: Callable[[str, BaseModel], None] | None = None,
     timeout: float = 120,
-    max_tokens: int = 32768,
+    max_tokens: int = DEFAULT_TASK_TOKENS,
+    context: ContextConfig | None = None,
     cancelled: Callable[[], bool] | None = None,
     approve: Callable[[ToolCall], bool] | None = None,
     approve_edit: Callable[[ToolCall, dict[str, str]], bool] | None = None,
@@ -37,6 +39,7 @@ def run(
         max_steps=max_steps,
         timeout=timeout,
         max_tokens=max_tokens,
+        context=context,
     )
     while state.phase != "completed":
         if cancelled and cancelled():

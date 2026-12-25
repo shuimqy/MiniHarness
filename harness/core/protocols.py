@@ -2,7 +2,7 @@
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Literal, Protocol
+from typing import Literal, Protocol, runtime_checkable
 
 from pydantic import BaseModel
 
@@ -53,12 +53,29 @@ class Tool(Protocol):
         ...
 
 
+class ToolRejected(ValueError):
+    """操作确定未执行，可直接向模型说明原因。"""
+
+
+class ToolFailed(Exception):
+    """工具已结束且明确返回失败，保留其输出供模型判断。"""
+
+
+@runtime_checkable
+class VersionedTool(Protocol):
+    """需要按预览版本执行的工具。"""
+
+    def preview(self, arguments: BaseModel) -> dict[str, str]: ...
+    def execute(self, arguments: BaseModel, *, version: str | None) -> str: ...
+
+
 @dataclass(frozen=True)
 class ModelResponse:
     """模型回复和供应商报告的总 Token 用量。缺少用量时为 None。"""
 
     message: Message
     total_tokens: int | None = None
+    completion_tokens: int | None = None
 
 
 class Model(Protocol):

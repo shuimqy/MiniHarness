@@ -101,6 +101,16 @@ class FileEditTests(unittest.TestCase):
         self.assertFalse(result.success)
         self.assertEqual(self.original, self.path.read_bytes())
 
+    def test_recovery_tools_keep_file_read_approval(self):
+        self.store.interrupt(self.run_id)
+        run_id = self.app.request("turn/start", {"prompt": "继续", "session_id": "edit"})["run_id"]
+        registry = self.app.tools_for_run(self.store.snapshot(run_id), tools_for(self.root, approve_reads=True))
+        self.assertIn("resume_task", {tool.name for tool in registry.tools})
+        call = ToolCall("read", "read_file", json.dumps({"path": self.path.name}))
+        self.assertTrue(registry.prepare(call).needs_approval)
+        self.assertFalse(registry.execute(call).success)
+        self.assertTrue(registry.execute(call, approved=True).success)
+
     def test_read_only_restart_retires_old_approval_prompt(self):
         pending = self.work()["pending"]
         self.registry = tools_for(self.root, mode=PermissionMode.READ_ONLY)

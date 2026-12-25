@@ -4,6 +4,7 @@ import time
 import uuid
 from collections.abc import Callable
 
+from harness.context.compaction import Summary
 from harness.context.messages import resume_messages
 from harness.core.protocols import Message, ToolCall, ToolResult
 from harness.runtime.state import State
@@ -21,12 +22,16 @@ def freeze_checkpoint(state: State, requested_at: float) -> None:
         state.phase = "tool"
 
 
-def restore_checkpoint(state: State, history: list[Message | ToolResult]) -> None:
+def restore_checkpoint(state: State, history: list[Message | ToolResult], summary: Summary | None = None) -> None:
     """更新会话历史并恢复倒计时，保留当前任务自己的消息和工具结果。"""
     remaining = state.interrupted_time_remaining
     if remaining is None:
         raise ValueError("任务缺少中断检查点。")
     state.messages, state.history_size = resume_messages(state.messages, state.history_size, history)
+    # 恢复前可能插入了新轮次。只复用与当前原文前缀一致的摘要。
+    candidates = [s for s in (state.summary, summary) if s and s.matches(state.messages)]
+    state.summary = max(candidates, key=lambda s: s.covered, default=None)
+    state.compact_until = 0
     state.deadline = time.time() + remaining
     state.interrupted_time_remaining = None
 

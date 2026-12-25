@@ -13,6 +13,7 @@ from interfaces.cli.sessions import choose_session
 from interfaces.local import TOKEN_ENV, LocalClient, launch_local_server
 from service.protocol import RequestError
 from service.config import user_memory
+from harness.context.config import DEFAULT_TASK_TOKENS
 from harness.memory.legacy import workspace_document
 
 
@@ -29,6 +30,8 @@ def _confirm(pending: dict) -> bool:
         _show_edit(pending["preview"])
         prompt = "允许这次修改吗？[y/N] "
     else:
+        if pending["tool"] == "shell":
+            print("Windows 沙箱 · 为列出的真实文件临时添加只读权限，输出将发送给模型。")
         prompt = f"允许 {pending['tool']!r} 使用参数 {pending['arguments']!r} 吗？[y/N] "
     try:
         return input(prompt).strip().lower() == "y"
@@ -132,7 +135,7 @@ def main():
     parser.add_argument("--max-steps", type=int, default=8, metavar="次数")
     parser.add_argument("--model", default=os.getenv("DEEPSEEK_MODEL"))
     parser.add_argument("--timeout", type=int, default=120, metavar="秒")
-    parser.add_argument("--max-tokens", type=int, default=32768, metavar="数量")
+    parser.add_argument("--max-tokens", type=int, default=DEFAULT_TASK_TOKENS, metavar="数量")
     args = parser.parse_args()
     if args.import_memory is not None:
         if args.connect or args.review or args.prompt:

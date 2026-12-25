@@ -8,6 +8,10 @@ from harness.runtime.state import State
 def event_details(state: State, status: str, event: str) -> dict:
     """从执行后的状态提取事件字段，工具参数和结果留在检查点中。"""
     details = {"status": status, "phase": state.phase, "step": state.steps}
+    if event == "compaction_started":
+        details.update(covered=state.compact_until, reserved_tokens=state.reservation)
+    elif event == "compaction_completed":
+        details.update(covered=state.summary.covered, compactions=state.compactions)
     call_id = None
     # 已处理的调用已经移出待办列表，其 ID 从刚写入的工具结果取得。
     if event in {"tool_completed", "tool_rejected", "denied", "manual_result"}:

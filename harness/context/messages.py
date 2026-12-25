@@ -7,11 +7,11 @@ from harness.core.protocols import Message, ToolCall, ToolResult
 Entry = Message | ToolResult
 
 
-def with_user_memory(instructions: str, document: str, max_tokens: int) -> str:
+def with_user_memory(instructions: str, document: str, context_window: int) -> str:
     """将用户的跨工作区记忆加入本轮固定前缀，长文可继续检索。"""
     if not document.strip():
         return instructions
-    size = min(8192, max_tokens // 4)
+    size = min(8192, context_window // 4)
     raw = document.strip().encode()
     excerpt = raw[:size].decode(errors="ignore")
     if len(raw) > size:
