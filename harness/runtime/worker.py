@@ -33,8 +33,9 @@ def execute(store, run_id, model: Model, registry):
     _execute_steps(store, row, state, model, registry)
 
 
-def _execute_steps(store, initial, state, model, registry):
+def _execute_steps(store, initial, state, model, registry, prepare_tools=None):
     """连续推进同一个内存状态，持久化检查点并在下一步开始前核验版本。"""
+    tools = None
     version = initial["version"]
     while True:
         row = store.execution_control(initial["id"], version)
@@ -47,7 +48,10 @@ def _execute_steps(store, initial, state, model, registry):
             status, event = "running", "interrupt_acknowledged"
         else:
             try:
-                event = advance(state, model, registry)
+                # 推理等待期间用户可以切换权限。每次工具预检从原始注册表重新派生会话视图。
+                if tools is None or state.phase in {"model", "tool"}:
+                    tools = prepare_tools(initial, registry) if prepare_tools else registry
+                event = advance(state, model, tools)
                 status = state.phase if state.phase in {"approval", "completed"} else "running"
             except (BudgetExceeded, StepLimitExceeded) as exc:
                 status, event, error = "expired", "budget_exhausted", str(exc)
@@ -72,8 +76,7 @@ def run_queue(store, model_for, registry, stop, *, once=False, prepare_tools=Non
         run_id = store.claim()
         if run_id is not None:
             row, state = store.execution_state(run_id)
-            tools = registry if prepare_tools is None else prepare_tools(row, registry)
-            _execute_steps(store, row, state, model_for(row["model"]), tools)
+            _execute_steps(store, row, state, model_for(row["model"]), registry, prepare_tools)
         if once:
             return
         if run_id is None:

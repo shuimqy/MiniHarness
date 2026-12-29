@@ -16,7 +16,7 @@ class ToolExecutor:
         self.policy = policy
 
     def preview(self, tool: Tool, call_id: str, arguments: BaseModel) -> dict[str, str] | ToolResult | None:
-        if self.policy.decide(tool) == Decision.DENY:
+        if self.policy.decide(tool, arguments) == Decision.DENY:
             return ToolResult(call_id, "当前权限禁止执行此操作。", False)
         if isinstance(tool, VersionedTool):
             try:
@@ -30,8 +30,13 @@ class ToolExecutor:
         on_start: Callable[[str, BaseModel], None] | None, *, approved: bool, version: str | None,
     ) -> ToolResult:
         """调用前再次检查，直接使用注册表也不能跳过权限限制。"""
-        if not self.policy.permits(tool, approved):
+        if not self.policy.permits(tool, arguments, approved):
             return ToolResult(call_id, "当前权限禁止执行，或本次调用尚未批准。", False)
+        if version is None and isinstance(tool, VersionedTool) and self.policy.decide(tool, arguments) == Decision.ALLOW:
+            preview = self.preview(tool, call_id, arguments)
+            if isinstance(preview, ToolResult):
+                return preview
+            version = preview["version"]
         if on_start:
             on_start(tool.name, arguments.model_copy(deep=True))
         try:

@@ -12,10 +12,11 @@ from harness.context.config import ContextConfig
 from harness.context.messages import with_user_memory
 from harness.persistence.errors import Conflict, QuotaExceeded
 from harness.persistence.store import TERMINAL, Store
+from harness.security.profiles import PermissionMode, profiles
 from harness.security.workspace import check_file_content, readable_file
 from harness.tools.registry import ToolRegistry
 from harness.tools.filesystem.list_files import ListFiles, ListFilesArguments
-from service.protocol import Directory, TurnPage
+from service.protocol import Directory, RequestParams, SetPermissions, TurnPage
 from harness.tools.tasks.recovery import ListInterruptedTasks, ResumeTask
 from service.protocol import Decision, EventQuery, RequestError, Resolution, RunRef, SessionList, SessionRef, StartTurn
 
@@ -29,10 +30,15 @@ SYSTEM_PROMPT = (
 class AppServer:
     """为各种客户端提供相同的任务操作，执行端从同一个库领取任务。"""
 
-    def __init__(self, store: Store, *, read_memory: Callable[[], str] | None = None):
+    def __init__(self, store: Store, *, read_memory: Callable[[], str] | None = None,
+                 mode: PermissionMode = PermissionMode.ASK):
+        self._default_mode = PermissionMode(mode)
         self._store = store
         self._read_memory = read_memory
         self._methods = {
+            "permissions/list": (RequestParams, self._profiles),
+            "permissions/get": (SessionRef, self._get_permission),
+            "permissions/set": (SetPermissions, self._set_permission),
             "session/list": (SessionList, self._list_sessions),
             "session/open": (SessionRef, self._open_session),
             "session/turns": (TurnPage, self._turns),
@@ -66,6 +72,26 @@ class AppServer:
             raise RequestError("conflict", str(exc)) from exc
         except QuotaExceeded as exc:
             raise RequestError("quota", str(exc)) from exc
+
+    def _profiles(self, params: RequestParams) -> dict:
+        return {"profiles": profiles(self._default_mode == PermissionMode.READ_ONLY)}
+
+    def _mode(self, session_id):
+        if not session_id:
+            return self._default_mode
+        saved = self._store.session_permission(session_id)
+        if self._default_mode == PermissionMode.READ_ONLY:
+            return PermissionMode.READ_ONLY
+        return PermissionMode(saved) if saved else self._default_mode
+
+    def _get_permission(self, params: SessionRef) -> dict:
+        return {"mode": self._mode(params.session_id).value}
+
+    def _set_permission(self, params: SetPermissions) -> dict:
+        if self._default_mode == PermissionMode.READ_ONLY and params.mode != "read-only":
+            raise Conflict("本地服务已锁定为只读模式。")
+        mode = self._store.session_permission(params.session_id, change=params.mode, default=self._default_mode.value)
+        return {"mode": mode}
 
     def _list_sessions(self, params: SessionList) -> dict:
         return self._store.list_sessions(params.offset)
@@ -135,6 +161,7 @@ class AppServer:
     def tools_for_run(self, row, registry: ToolRegistry) -> ToolRegistry:
         """在会话有可恢复任务时，给模型提供该会话的查询和恢复工具。"""
         session_id = row["session_id"]
+        registry = registry.for_mode(self._mode(session_id))
         list_tasks = partial(self._store.interrupted_tasks, session_id, row["parent_run_id"])
         if session_id is None or not list_tasks():
             return registry

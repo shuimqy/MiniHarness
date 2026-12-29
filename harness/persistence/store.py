@@ -46,6 +46,11 @@ class Store:
                     session_id TEXT, model TEXT, interrupt_requested_at REAL, redirect_id TEXT
                 );
                 CREATE INDEX IF NOT EXISTS runs_status ON runs(status);
+                CREATE TABLE IF NOT EXISTS session_permissions(
+                    workspace TEXT NOT NULL, session_id TEXT NOT NULL,
+                    mode TEXT NOT NULL CHECK(mode IN ('read-only','ask','auto')),
+                    PRIMARY KEY(workspace,session_id)
+                );
                 CREATE TABLE IF NOT EXISTS session_history(
                     session_id TEXT PRIMARY KEY, end_offset INTEGER NOT NULL
                 );
@@ -134,6 +139,35 @@ class Store:
         """用调用方提供的连接追加一条事件，跟随其事务提交。"""
         db.execute("INSERT INTO events(run_id,kind,created,details) VALUES(?,?,?,?)",
                    (run_id, kind, time.time(), json.dumps(details)))
+
+    def session_permission(self, session_id, *, change=None, default=None):
+        """按工作区和会话保存偏好。权限切换与撤销旧批准在同一写事务中完成。"""
+        with self.connection(write=change is not None) as db:
+            owner = db.execute("SELECT workspace FROM runs WHERE session_id=? LIMIT 1", (session_id,)).fetchone()
+            if owner and owner["workspace"] != self.workspace:
+                raise Conflict("该会话属于其他工作区。")
+            key = (self.workspace, session_id)
+            saved = db.execute("SELECT mode FROM session_permissions WHERE workspace=? AND session_id=?", key).fetchone()
+            current = saved["mode"] if saved else default
+            if change is None or current == change:
+                return current
+            rows = db.execute("""SELECT * FROM runs WHERE workspace=? AND session_id=?
+                                AND status IN ('queued','running','approval','interrupted')""", key).fetchall()
+            for row in rows:
+                state = State.load(row["checkpoint"])
+                if row["status"] == "running":
+                    if state.phase in {"tool", "invoking"}:
+                        raise Conflict("工具正在执行，请稍后切换权限。")
+                    continue
+                if row["status"] == "approval" or state.approved:
+                    state = self._load_state(row)
+                    # 提高权限也不能追认已弹出的请求。
+                    state.finish_call(ToolResult(state.pending[0].id, "会话权限已切换，本次调用已取消。", False))
+                    status = "interrupted" if row["status"] == "interrupted" else "queued"
+                    self.update(db, row, state, status, "permission_changed")
+            db.execute("INSERT OR REPLACE INTO session_permissions(workspace,session_id,mode) VALUES(?,?,?)",
+                       (*key, change))
+            return change
 
     def _history_end(self, db, session_id):
         """首次续聊时从旧数据库最后完成的检查点导入该会话。"""

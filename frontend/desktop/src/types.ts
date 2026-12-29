@@ -22,7 +22,7 @@ export type Board = {
   hiddenRuns?: string[]
 }
 export type Saved = { current: string; boards: Record<string, Board> }
-export type Workspace = { root: string; key: string; saved: Saved | null; model: string; mode: string }
+export type Workspace = { root: string; key: string; saved: Saved | null; model: string }
 export type Session = { session_id: string; title: string; status: string }
 export type Entry = { 名称: string; 类型: string }
 export type Message = {

@@ -21,11 +21,20 @@ class ShellTests(unittest.TestCase):
         self.registry = ToolRegistry([self.tool])
         self.call = ToolCall("call", "shell", json.dumps({"command": "ver", "files": ["file.txt"]}))
 
-    def test_registration_is_opt_in(self):
-        with patch.dict(os.environ, HARNESS_SHELL="0"):
-            self.assertNotIn("shell", {t.name for t in tools_for(Path.cwd()).tools})
-        with patch.dict(os.environ, HARNESS_SHELL="1"):
-            self.assertEqual("shell" in {t.name for t in tools_for(Path.cwd()).tools}, os.name == "nt")
+    def test_registration_defaults_to_windows_and_respects_override(self):
+        with patch.dict(os.environ):
+            os.environ.pop("HARNESS_SHELL", None)
+            registry = tools_for(Path.cwd())
+            self.assertEqual("shell" in {t.name for t in registry.tools}, os.name == "nt")
+            if os.name == "nt":
+                self.assertEqual(registry.permission(self.call), Decision.ASK)
+            for setting in ("0", "", "invalid", "1"):
+                os.environ["HARNESS_SHELL"] = setting
+                self.assertEqual("shell" in {t.name for t in tools_for(Path.cwd()).tools},
+                                 os.name == "nt" and setting == "1")
+                readonly = tools_for(Path.cwd(), mode=PermissionMode.READ_ONLY)
+                self.assertNotIn("shell", {t.name for t in readonly.tools})
+                self.assertFalse(readonly.execute(self.call, approved=True).success)
 
     def test_permission_and_replay(self):
         self.assertEqual(self.registry.permission(self.call), Decision.ASK)

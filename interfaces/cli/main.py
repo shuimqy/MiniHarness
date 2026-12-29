@@ -9,6 +9,7 @@ from contextlib import nullcontext
 from pathlib import Path
 from sqlite3 import Error as SQLiteError
 
+from interfaces.cli.permissions import permissions
 from interfaces.cli.sessions import choose_session
 from interfaces.local import TOKEN_ENV, LocalClient, launch_local_server
 from service.protocol import RequestError
@@ -102,7 +103,7 @@ def run_turn(client: LocalClient, prompt: str, options: dict, *, interactive: bo
 
 def chat(client: LocalClient, options: dict) -> None:
     """接收多个用户输入，用同一个会话 ID 执行各轮任务。"""
-    print("输入任务开始对话，输入 /resume 选择历史会话，输入 /exit 退出。")
+    print("/resume 选择会话  /permissions 设置权限  /exit 退出")
     print(f"会话 ID {options['session_id']}")
     try:
         while True:
@@ -112,6 +113,9 @@ def chat(client: LocalClient, options: dict) -> None:
             if not prompt:
                 continue
             try:
+                if prompt.split(maxsplit=1)[0] == "/permissions":
+                    permissions(client, options["session_id"], prompt[len("/permissions"):].strip())
+                    continue
                 if prompt == "/resume":
                     options["session_id"] = choose_session(client, options["session_id"])
                     continue
@@ -140,8 +144,8 @@ def main():
     if args.import_memory is not None:
         if args.connect or args.review or args.prompt:
             parser.error("--import-memory 是独立的本地操作。")
-        if os.getenv("HARNESS_PERMISSION_MODE", "default") != "default":
-            parser.error("导入记忆需要 default 权限模式。")
+        if os.getenv("HARNESS_PERMISSION_MODE", "ask") not in {"default", "ask", "auto"}:
+            parser.error("只读模式禁止导入记忆。")
         try:
             source = args.import_memory.resolve(strict=True)
             if not source.is_dir():

@@ -38,7 +38,7 @@ class Shell:
     replay_safe = False
     parameters = ShellArguments
     description = (
-        "在 Windows 沙箱临时目录执行一次 cmd 命令，需要用户审批。"
+        "在 Windows 沙箱临时目录执行一次 cmd 命令，按会话权限审批。"
         "只读访问 files 列出的工作区文本文件，例如 find /v \"\" < \"%WORKSPACE%\\main.py\"。"
         "临时目录会清空，无网络能力。修改工作区请使用 edit_file。"
     )

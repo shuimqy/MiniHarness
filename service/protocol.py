@@ -1,6 +1,8 @@
 """App Server ????????????????"""
 
 from harness.context.config import DEFAULT_TASK_TOKENS
+from typing import Literal
+
 from pydantic import BaseModel, ConfigDict, Field
 
 
@@ -25,6 +27,10 @@ class SessionList(RequestParams):
 
 class SessionRef(RequestParams):
     session_id: str = Field(min_length=1, max_length=128)
+
+
+class SetPermissions(SessionRef):
+    mode: Literal["read-only", "ask", "auto"]
 
 
 class TurnPage(SessionRef):

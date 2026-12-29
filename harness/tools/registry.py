@@ -22,7 +22,7 @@ class CallPlan:
 class ToolRegistry:
     """按工具名查找实现，并提供审批和重放所需的工具属性。"""
 
-    def __init__(self, tools: Sequence[Tool], *, mode: PermissionMode = PermissionMode.DEFAULT,
+    def __init__(self, tools: Sequence[Tool], *, mode: PermissionMode = PermissionMode.ASK,
                  ask_for: frozenset[str] = frozenset()):
         self._executor = ToolExecutor(SecurityPolicy(PermissionMode(mode), frozenset(ask_for)))
         self._by_name = {tool.name: tool for tool in tools}
@@ -32,6 +32,13 @@ class ToolRegistry:
     @property
     def mode(self) -> PermissionMode:
         return self._executor.policy.mode
+
+    def for_mode(self, mode: PermissionMode) -> "ToolRegistry":
+        """派生独立工具视图，不能突破服务端只读上限。"""
+        if self.mode == PermissionMode.READ_ONLY or self.mode == mode:
+            return self
+        tools = [tool for tool in self.tools if mode != PermissionMode.READ_ONLY or tool.name != "shell"]
+        return ToolRegistry(tools, mode=mode, ask_for=self._executor.policy.ask_for)
 
     def extended(self, *tools: Tool) -> "ToolRegistry":
         """添加会话工具时保留原有审批要求。"""
@@ -44,7 +51,10 @@ class ToolRegistry:
 
     def permission(self, call: ToolCall) -> Decision:
         """按服务端选定的权限等级判断本次操作。"""
-        return self._executor.policy.decide(self._by_name.get(call.name))
+        arguments = self.validate(call)
+        if isinstance(arguments, ToolResult):
+            return Decision.DENY
+        return self._executor.policy.decide(self._by_name[call.name], arguments)
 
     def preview(self, call: ToolCall, arguments: BaseModel) -> dict[str, str] | ToolResult | None:
         """为编辑生成审批预览，预检失败时返回对应的工具结果。"""
@@ -70,11 +80,11 @@ class ToolRegistry:
         arguments = self.validate(call)
         if isinstance(arguments, ToolResult):
             return arguments
-        decision = self.permission(call)
+        decision = self._executor.policy.decide(self._by_name[call.name], arguments)
         if decision == Decision.DENY:
             return ToolResult(call.id, "当前权限禁止执行此操作。", False)
         ask = decision == Decision.ASK
-        preview = self.preview(call, arguments) if ask else None
+        preview = self.preview(call, arguments)
         if isinstance(preview, ToolResult):
             return preview
         return CallPlan(ask, self.replay_safe(call), preview)

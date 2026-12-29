@@ -36,13 +36,13 @@ def main():
     store = store_from_env()
     root = Path(os.getenv("HARNESS_WORKSPACE", "."))
     try:
-        mode = PermissionMode(os.getenv("HARNESS_PERMISSION_MODE", "default"))
+        mode = PermissionMode(os.getenv("HARNESS_PERMISSION_MODE", "ask"))
     except ValueError:
-        parser.error("HARNESS_PERMISSION_MODE 必须为 default 或 read-only。")
+        parser.error("HARNESS_PERMISSION_MODE 必须为 ask、auto 或 read-only。")
     memory = user_memory(read_only=mode == PermissionMode.READ_ONLY)
-    registry = tools_for(root, approve_reads=True, mode=mode, memory=memory)
+    registry = tools_for(root, mode=mode, memory=memory)
     default_model = os.getenv("DEEPSEEK_MODEL", "deepseek-v4-flash")
-    app = AppServer(store, read_memory=memory.document)
+    app = AppServer(store, read_memory=memory.document, mode=mode)
     with worker_lock(store.path), OpenAI(
         api_key=key, base_url="https://api.deepseek.com", max_retries=0,
     ) as client, LocalServer(app, token, args.port) as server:

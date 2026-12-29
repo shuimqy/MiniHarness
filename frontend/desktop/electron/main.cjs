@@ -7,6 +7,9 @@ const { launch } = require('./server.cjs')
 const methods = new Set([
   'workspace/list',
   'workspace/preview',
+  'permissions/list',
+  'permissions/get',
+  'permissions/set',
   'session/list',
   'session/turns',
   'turn/start',
@@ -83,7 +86,6 @@ ipcMain.handle('workspace', async (_, choose) => {
       key: workspace.key,
       saved,
       model: process.env.DEEPSEEK_MODEL || 'deepseek-v4-flash',
-      mode: process.env.HARNESS_PERMISSION_MODE || 'default',
     }
   } finally {
     opening = false

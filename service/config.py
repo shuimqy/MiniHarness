@@ -44,7 +44,7 @@ def recover_sandbox() -> str | None:
     return None
 
 
-def tools_for(root: Path, *, approve_reads=False, mode: PermissionMode = PermissionMode.DEFAULT,
+def tools_for(root: Path, *, approve_reads=False, mode: PermissionMode = PermissionMode.ASK,
               memory: UserMemory | None = None):
     """创建工作区工具。Worker 可要求用户先批准读取文件。"""
     reader = ReadFile(root)
@@ -52,7 +52,8 @@ def tools_for(root: Path, *, approve_reads=False, mode: PermissionMode = Permiss
     memory = memory or user_memory(read_only=mode == PermissionMode.READ_ONLY)
     tools = [Add(), ListFiles(root), reader, EditFile(root),
              Remember(memory.save), SearchMemory(memory.search), ForgetMemory(memory.forget)]
-    if os.name == "nt" and os.getenv("HARNESS_SHELL") == "1":
+    # Windows 默认提供沙箱命令。只读模式不向模型发布 Shell，未知开关值按关闭处理。
+    if os.name == "nt" and mode != PermissionMode.READ_ONLY and os.getenv("HARNESS_SHELL", "1") == "1":
         from harness.security.sandbox.windows import WindowsSandbox
         from harness.tools.shell.command import Shell
 

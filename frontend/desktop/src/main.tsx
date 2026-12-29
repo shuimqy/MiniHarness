@@ -16,12 +16,12 @@ import {
   Pencil,
   Plus,
   RefreshCw,
-  ShieldCheck,
   X,
 } from 'lucide-react'
 import '@xyflow/react/dist/style.css'
 import './style.css'
 import { Canvas, RichText } from './Canvas'
+import { Permissions } from './Permissions'
 import { Focus } from './Focus'
 import { branch, mergeLegacy, nextPosition, syncCards } from './branches'
 import { Chat } from './Chat'
@@ -312,10 +312,7 @@ function Desktop({ workspace, choose, warn }: DesktopProps) {
                 })}
               </div>
             )}
-            <div className="mode">
-              <ShieldCheck />
-              {workspace.mode === 'read-only' ? '只读' : '默认权限'}
-            </div>
+            <Permissions key={id} session={id} request={request} report={report} />
           </aside>
         )}
         <ReactFlowProvider key={id}>

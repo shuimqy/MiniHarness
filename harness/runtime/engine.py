@@ -102,6 +102,10 @@ def advance(state: State, model: Model, registry, on_start=None):
     if isinstance(plan, ToolResult):
         state.finish_call(plan)
         return "tool_rejected"
+    # 自动审批也绑定进入 invoking 前的文件版本，不能把预览替换成新版本直接执行。
+    if state.phase == "invoking" and not plan.needs_approval and state.edit_preview != plan.preview:
+        state.finish_call(ToolResult(call.id, "文件版本已变化，本次自动修改已取消。", False))
+        return "tool_rejected"
     state.edit_preview = plan.preview
     if plan.needs_approval and state.approved != state.binding():
         state.approved = ""
@@ -117,6 +121,9 @@ def advance(state: State, model: Model, registry, on_start=None):
         try:
             result = registry.execute(call, on_start, approved=state.approved == state.binding(), version=version)
         except ApprovalExpired:
+            if not plan.needs_approval:
+                state.finish_call(ToolResult(call.id, "文件版本已变化，本次自动修改已取消。", False))
+                return "tool_rejected"
             state.approved = ""
             state.phase = "tool"
             return "file_changed"

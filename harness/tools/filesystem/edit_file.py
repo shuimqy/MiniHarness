@@ -32,7 +32,7 @@ def _version(path: Path, raw: bytes) -> str:
 
 class EditFile:
     name = "edit_file"
-    description = "精确替换工作区已有 UTF-8 文件中的一处文本，修改前展示差异并等候用户批准。"
+    description = "精确替换工作区已有 UTF-8 文件中的一处文本，按会话权限审批并复核文件版本。"
     parameters = EditArguments
     replay_safe = False
     operation = "write"

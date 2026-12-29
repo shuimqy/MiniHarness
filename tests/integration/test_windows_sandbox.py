@@ -107,13 +107,21 @@ class WindowsSandboxTests(unittest.TestCase):
             self.assertEqual(len(result.output), 16384)
 
     def test_runtime_approval_to_real_shell(self):
+        self._run_shell("ask")
+
+    def test_runtime_auto_to_real_shell(self):
+        self._run_shell("auto")
+
+    def _run_shell(self, mode):
+        from harness.security.profiles import PermissionMode
         from unittest.mock import Mock
 
         from harness.core.protocols import Message, ModelResponse, ToolCall
         from harness.runtime.loop import run
         from service.config import tools_for
 
-        with tempfile.TemporaryDirectory() as other, patch.dict(os.environ, HARNESS_SHELL="1"):
+        with tempfile.TemporaryDirectory() as other, patch.dict(os.environ):
+            os.environ.pop("HARNESS_SHELL", None)
             model = Mock()
             call = ToolCall("cmd", "shell", '{"command":"echo harness-probe"}')
             model.respond.side_effect = [
@@ -122,8 +130,11 @@ class WindowsSandboxTests(unittest.TestCase):
             ]
             approve = Mock(return_value=True)
             with patch("harness.security.sandbox.windows.WindowsSandbox", return_value=self.box):
-                run("验证", model, tools_for(Path(other)), approve=approve)
-            approve.assert_called_once_with(call)
+                run("验证", model, tools_for(Path(other)).for_mode(PermissionMode(mode)), approve=approve)
+            if mode == "ask":
+                approve.assert_called_once_with(call)
+            else:
+                approve.assert_not_called()
             result = model.respond.call_args.args[0][-1]
             self.assertTrue(result.success)
             self.assertIn("harness-probe", result.content)

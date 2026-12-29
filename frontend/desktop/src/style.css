@@ -261,11 +261,43 @@ button span,
   opacity: 1;
 }
 .mode {
-  gap: 8px;
-  color: #737482;
-  padding: 14px 10px;
+  position: relative;
+  flex-shrink: 0;
+  margin-top: auto;
+  padding: 7px 0;
   border-top: 1px solid var(--line);
-  font-size: 12px;
+}
+.modeTrigger {
+  width: 100%;
+  color: #5d5d70;
+}
+.modeTrigger .lucide-chevron-up, .modeMenu svg {
+  margin-left: auto;
+}
+.modeMenu {
+  position: absolute;
+  z-index: 5;
+  bottom: 100%;
+  left: 0;
+  width: 284px;
+  padding: 5px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: white;
+  box-shadow: 0 6px 24px #24233c1c;
+}
+.modeMenu button {
+  width: 100%;
+}
+.modeMenu button[aria-pressed="true"] {
+  background: var(--wash);
+  color: var(--purple);
+}
+.modeMenu small {
+  display: block;
+  margin-top: 3px;
+  font-size: 11px;
+  color: #69697b;
 }
 main {
   flex: 1;

@@ -4,7 +4,7 @@
 
 **面向长程任务的本地 Agent 运行时，支持分支对话、工具审批与中断恢复。**
 
-[快速启动](#快速启动) · [画布操作](#画布操作) · [中断与恢复](#中断与恢复) · [系统架构](#系统架构) · [开发与验证](#开发与验证)
+[快速启动](#快速启动) · [画布操作](#画布操作) · [中断与恢复](#中断与恢复) · [系统架构](#系统架构) · [系统设计文档](Agent_Harness_系统设计.docx) · [开发与验证](#开发与验证)
 
 </div>
 
@@ -29,6 +29,12 @@ uv sync --locked
 ```
 
 ### 桌面端
+
+Windows 下可双击仓库根目录的 [start-desktop.cmd](start-desktop.cmd)。双击前请将 `DEEPSEEK_API_KEY` 设置为用户环境变量。脚本会补齐缺失的虚拟环境、桌面依赖和前端构建，之后直接使用已有构建。修改前端源码后，运行 `npm.cmd --prefix frontend/desktop run build` 再打开。
+
+点击右上角 **×** 会请求中断当前工作区的活动任务，关闭桌面端启动的本地服务和执行线程，然后退出 Electron。独立启动的 CLI 和服务不受影响。
+
+也可以在终端安装并启动桌面端。
 
 ```powershell
 npm.cmd --prefix frontend/desktop ci
@@ -58,7 +64,7 @@ uv run mini-harness
 | 检查文件修改 | 核对路径与差异，选择 **允许一次** 或 **拒绝**。文件在审批期间发生变化时，原批准失效 |
 | 返回画布 | 在聚焦窗口按 `Esc`。回到画布后再按 `Esc` 会中断正在执行的任务 |
 
-**节点连线与对话历史**　执行前，连入任务卡的材料会作为引用。文件引用只提供相对路径，模型读取文本仍需审批。执行后，SQLite 记录父任务 ID，移动卡片或调整连线不会改写这轮对话的历史。
+**节点连线与对话历史**　执行前，连入任务卡的材料会作为引用。文件引用只提供相对路径，模型可读取工作区内允许访问的普通文本。执行后，SQLite 记录父任务 ID，移动卡片或调整连线不会改写这轮对话的历史。
 
 <details>
 <summary>从旧版画布升级</summary>
@@ -165,22 +171,32 @@ App Server 在本机回环地址接收请求。Worker 从 SQLite 领取任务，
 </details>
 
 <details>
-<summary>文件审批与只读模式</summary>
+<summary>会话权限与工具审批</summary>
 
-默认模式 `default` 下，`edit_file` 只能对工作区已有 UTF-8 文件作一次精确替换。原文须唯一匹配。CLI 会显示目标路径和实际差异，输入 `y` 只批准这一次修改，直接回车表示拒绝。如果审批时文件内容发生变化，仍能唯一匹配的修改会重新展示差异，否则该次编辑失败。
+CLI 输入 `/permissions` 打开选择器，也可以输入 `/permissions read-only`、`/permissions ask` 或 `/permissions auto`。桌面端在左侧栏底部切换。设置按工作区和会话保存在 SQLite，同一画布的分支共用设置，重新打开会话时沿用。
 
-只读模式 `read-only` 禁止修改文件、写入或删除长期记忆，也禁止执行未声明操作类型的工具。权限等级由启动 App Server 的进程决定，同一服务器的客户端共享该等级。两个等级下，列目录可直接执行，读取文件仍需审批。
+| 操作 | 只读 `read-only` | 询问审批 `ask`（默认） | 自动审批 `auto` |
+| --- | --- | --- | --- |
+| 列出目录、读取普通文本、检索用户记忆 | 允许 | 允许 | 允许 |
+| 修改工作区内常规文本和源码 | 禁止 | 询问 | 允许 |
+| 修改其他可编辑文件、写入或删除长期记忆 | 禁止 | 询问 | 询问 |
+| 不带文件授权的 `ver`、`cd`、简单 `echo` | 禁止 | 询问 | 允许 |
+| 其他 Shell 命令及申请文件授权的命令 | 禁止 | 询问 | 询问 |
 
-恢复任务时，执行器按当前服务的权限重新检查调用。即使之前已经批准，切换到只读模式后也无法继续写入。文件编辑和记忆等工具在本地 Python 进程中运行。
+`edit_file` 仅支持精确替换已有 UTF-8 文件中的一处唯一匹配。手动批准时先查看差异，CLI 输入 `y` 仅批准一次，直接回车拒绝。自动编辑也要复核版本，文件若在预检后变化，本次自动修改取消。隐藏目录、硬链接、配置文件和未列入[自动审批规则](harness/security/risk.py)的修改仍需询问。敏感路径和工作区边界限制在所有模式下生效。仅在信任项目和任务内容时开启自动审批。
 
-**Windows Shell（实验性，默认关闭）** 在启动本地服务前设置 `$env:HARNESS_SHELL = "1"`。默认权限下每次执行都要确认命令和文件列表，`read-only` 模式拒绝 Shell。命令在独立 AppContainer 临时目录内运行，临时为指定的真实文件添加只读 ACL，输出会交给模型。服务启动和下一次命令前自动核对残留授权，无法确认文件身份时暂停 Shell。系统已有权限仍可能允许访问其他资源。仅用于受控测试，详见[隔离范围与限制](harness/security/sandbox/README.md)。
+模型推理期间切换权限，后续工具预检使用新设置。切换会取消当前待审批或已批准但还在排队的调用，旧批准凭证失效。工具调用正在执行时需等其结束。模型无法通过工具自行调整权限。
+
+**Windows Shell（实验性，默认启用）** 可输入「用 Shell 执行 `ver`，告诉我 Windows 版本」。只读模式下不提供 Shell。如需统一关闭，在启动本地服务前设置 `$env:HARNESS_SHELL = "0"`。自动审批不会解除沙箱限制。
+
+命令在独立 AppContainer 临时目录内运行，临时为指定的真实文件添加只读 ACL，输出会交给模型。服务启动和下一次命令前自动核对残留授权，无法确认文件身份时暂停 Shell。系统已有权限仍可能允许访问其他资源。仅用于受控测试，详见[隔离范围与限制](harness/security/sandbox/README.md)。
 
 ```powershell
 $env:HARNESS_PERMISSION_MODE = "read-only"
 uv run mini-harness
 ```
 
-切回默认模式时，将此变量设为 `default` 并重新启动 App Server。若服务在写入后、结果保存前退出，可使用同一数据库运行 `uv run mini-harness --review <任务ID>`。对照差异检查本地文件，再提交实际结果，Worker 会从核对后的位置继续。
+启动时设置 `read-only` 会锁定整个服务为只读。设为 `ask`（兼容旧值 `default`）或 `auto` 并重启服务，可为尚未设置权限的会话指定默认值。若服务在写入后、结果保存前退出，可使用同一数据库运行 `uv run mini-harness --review <任务ID>`。对照差异检查本地文件，再提交实际结果，Worker 会从核对后的位置继续。
 
 </details>
 
@@ -230,6 +246,8 @@ uv run mini-harness --connect 8765 --session my-session
 | `workspace/list`、`workspace/preview` | 列出工作区目录、在本地预览文件 |
 | `session/list`、`session/open`、`session/turns` | 列出会话、预览对话、分页查看任务和工具记录 |
 | `turn/start`、`turn/status`、`turn/events` | 创建任务、查询状态、按事件 ID 补读执行进度 |
+| `permissions/list` | 查看当前服务提供的权限选项 |
+| `permissions/get`、`permissions/set` | 查询和设置会话权限 |
 | `turn/approve` | 批准或拒绝当前工具调用 |
 | `turn/interrupt`、`turn/continue` | 中断任务、按原任务 ID 继续执行 |
 | `turn/resume` | 提交待核对工具的实际执行结果 |
@@ -250,4 +268,4 @@ uv run python -m unittest discover -s tests/integration -v
 npm.cmd --prefix frontend/desktop run build
 ```
 
-默认集成测试通过本机连接验证文件读取、审批、任务中断、自然语言恢复、分支隔离与会话归档。
+默认集成测试通过本机连接验证文件读取、会话权限切换、审批失效、任务中断、自然语言恢复、分支隔离与会话归档。Windows AppContainer 实机测试需要[单独启用](harness/security/sandbox/README.md#实机测试)。
